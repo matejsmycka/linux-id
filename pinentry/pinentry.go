@@ -19,6 +19,9 @@ func New() *Pinentry {
 type Pinentry struct {
 	mu            sync.Mutex
 	activeRequest *request
+
+	// process replaces the pinentry program. Only tests set it.
+	process pinentry.Process
 }
 
 type request struct {
@@ -113,7 +116,12 @@ func (pe *Pinentry) prompt(req *request, prompt string) {
 		clientBinary = "pinentry"
 	}
 
-	client, err := pinentry.NewClient(clientOptions(clientBinary, prompt)...)
+	options := clientOptions(clientBinary, prompt)
+	if pe.process != nil {
+		options = append(options, pinentry.WithProcess(pe.process))
+	}
+
+	client, err := pinentry.NewClient(options...)
 	if err != nil {
 		sendResult(Result{Error: err})
 		return
