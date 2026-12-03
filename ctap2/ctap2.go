@@ -19,6 +19,7 @@ const (
 	StatusUserActionTimeout   = byte(0x2F) // CTAP 2.1 §8.2 / FIDO_ERR_USER_ACTION_TIMEOUT
 	StatusNotAllowed          = byte(0x30)
 	StatusUVInvalid           = byte(0x3F)
+	StatusOther               = byte(0x7F)
 )
 
 // authenticatorData flags (WebAuthn §6.1).
