@@ -26,3 +26,4 @@ Scripts open the device only through `fidodev.device()`.
 | `test_clientpin.py unavailable` | with `LINUXID_FLAGS="--auth e2e-unavailable"`: unusable sensor falls back to the PIN |
 | `test_credmgmt.py` | credential management (enumerate, update, delete, revocation) and the `linux-id creds` CLI; set `BIN=<binary>` |
 | `test_extensions.py` | hmac-secret (both protocols, one and two salts), WebAuthn PRF through hmac-secret-mc, credProtect levels |
+| `test_ssh.sh` | OpenSSH resident `ecdsa-sk` keys with verify-required, signing, `ssh-keygen -K`; needs `bwrap`. Run as `run.sh <bin> e2e/test_ssh.sh` |

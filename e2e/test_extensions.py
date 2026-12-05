@@ -22,7 +22,7 @@ alg = [{"type": "public-key", "alg": -7}]
 
 print("extensions", ctap.info.extensions)
 assert ctap.info.extensions == ["credProtect", "hmac-secret", "hmac-secret-mc"], ctap.info.extensions
-assert "FIDO_2_0" in ctap.info.versions, ctap.info.versions
+assert ctap.info.versions == ["FIDO_2_0", "FIDO_2_1", "U2F_V2"], ctap.info.versions
 ok("GetInfo advertises credProtect, hmac-secret, hmac-secret-mc")
 
 

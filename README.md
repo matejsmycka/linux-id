@@ -73,7 +73,7 @@ However, after a discussion with the author, I have decided to create a new repo
 
 ## CTAP2 / Passkeys
 
-linux-id supports CTAP2 in addition to CTAP1/U2F, enabling passkey registration and authentication.
+linux-id supports CTAP2 in addition to CTAP1/U2F, enabling passkey registration and authentication. It implements CTAP 2.1: pinUvAuthToken (PIN/UV auth protocols 1 and 2), authenticatorCredentialManagement, authenticatorSelection, authenticatorReset, and the `credProtect`, `hmac-secret` (WebAuthn PRF) and `hmac-secret-mc` extensions. It sends CTAPHID keepalives while waiting for you and stops waiting when the browser cancels.
 
 Use `--auth fprintd` for fingerprint authentication (sets UV flag, required by some sites); the default `pinentry` mode shows a click dialog but does not set UV.
 
@@ -113,6 +113,20 @@ linux-id supports `credProtect`, and `hmac-secret` and `hmac-secret-mc`, which b
 `linux-id reset`, or the browser's "reset security key" (within 10 seconds of linux-id starting: restart the service when the browser asks you to re-insert the key, then touch the sensor), retires every credential linux-id ever created, empties the passkey list and removes the PIN.
 
 Credential keys are bound to a credential generation: a TPM monotonic NV counter (index `0x013C1D01`) whose secret is derived inside the TPM each time it is needed. A reset increments the counter, so it cannot be undone. Credentials created by earlier linux-id versions keep working after upgrading, until the first reset retires them (recorded in NV index `0x013C1D02`).
+
+### ssh
+
+OpenSSH security keys work, including resident keys: `ssh-keygen -t ecdsa-sk -O resident -O verify-required`, and `ssh-keygen -K` to download them.
+
+### Options
+
+- `--auth fprintd|pinentry`: how the user is verified.
+- `--notify`: with fprintd, also show a desktop notification naming the site.
+- `--credstore FILE`: where discoverable credentials and the PIN state are kept.
+
+### Tests
+
+`go test ./...` runs the unit tests; `LINUXID_TPM_TEST=1` adds tests against `/dev/tpmrm0` (they use their own NV indices and remove them). [`e2e/`](e2e/README.md) drives a throwaway instance over the real uhid transport with python-fido2 and OpenSSH.
 
 ## Future work
 
