@@ -2,23 +2,28 @@ package ctap2
 
 // CTAP2 command codes (first byte of CmdCbor payload).
 const (
-	CmdMakeCredential = 0x01
-	CmdGetAssertion   = 0x02
-	CmdGetInfo        = 0x04
+	CmdMakeCredential   = 0x01
+	CmdGetAssertion     = 0x02
+	CmdGetInfo          = 0x04
+	CmdGetNextAssertion = 0x08
+	CmdSelection        = 0x0B
 )
 
 // CTAP2 status codes (first byte of CmdCbor response).
 const (
-	StatusOK                  = byte(0x00)
-	StatusInvalidCbor         = byte(0x12)
-	StatusCredentialExcluded  = byte(0x19) // credential in excludeList already exists
-	StatusUnsupportedAlg      = byte(0x26)
-	StatusOperationDenied     = byte(0x27)
-	StatusInvalidOption       = byte(0x2C) // uv=true but authenticator cannot verify identity
-	StatusNoCredentials       = byte(0x2E)
-	StatusUserActionTimeout   = byte(0x2F) // CTAP 2.1 §8.2 / FIDO_ERR_USER_ACTION_TIMEOUT
-	StatusNotAllowed          = byte(0x30)
-	StatusUVInvalid           = byte(0x3F)
+	StatusOK                 = byte(0x00)
+	StatusInvalidCommand     = byte(0x01)
+	StatusInvalidCbor        = byte(0x12)
+	StatusCredentialExcluded = byte(0x19) // credential in excludeList already exists
+	StatusUnsupportedAlg     = byte(0x26)
+	StatusOperationDenied    = byte(0x27)
+	StatusInvalidOption      = byte(0x2C) // uv=true but authenticator cannot verify identity
+	StatusNoCredentials      = byte(0x2E)
+	StatusKeepaliveCancel    = byte(0x2D) // request cancelled with CTAPHID_CANCEL
+	StatusUserActionTimeout  = byte(0x2F) // CTAP 2.1 §8.2 / FIDO_ERR_USER_ACTION_TIMEOUT
+	StatusNotAllowed         = byte(0x30)
+	StatusUVInvalid          = byte(0x3F)
+	StatusOther              = byte(0x7F)
 )
 
 // authenticatorData flags (WebAuthn §6.1).
@@ -67,11 +72,15 @@ type CredDescriptor struct {
 	ID   []byte `cbor:"id"`
 }
 
+// MakeCredOptions and GetAssertOptions hold the request's options map. UP is
+// a pointer because it defaults to true when absent.
 type MakeCredOptions struct {
-	RK bool `cbor:"rk,omitempty"`
-	UV bool `cbor:"uv,omitempty"`
+	RK bool  `cbor:"rk,omitempty"`
+	UP *bool `cbor:"up,omitempty"`
+	UV bool  `cbor:"uv,omitempty"`
 }
 
 type GetAssertOptions struct {
-	UV bool `cbor:"uv,omitempty"`
+	UP *bool `cbor:"up,omitempty"`
+	UV bool  `cbor:"uv,omitempty"`
 }
