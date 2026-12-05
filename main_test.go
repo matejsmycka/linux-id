@@ -629,7 +629,8 @@ func TestGetAssertion_AuthFlagsHonest(t *testing.T) {
 // "id", "name", "displayName" — not integer keys. Catches the PR's int-key
 // schema regression.
 func TestGetAssertion_UserEntityUsesStringKeys(t *testing.T) {
-	verifier := &fakeVerifier{nextResult: VerifyResult{OK: true}}
+	// UV, so the user entity carries name and displayName.
+	verifier := &fakeVerifier{performsUV: true, nextResult: VerifyResult{OK: true}}
 	s := newTestServer(t, verifier, &fakePinentry{})
 	// Register a resident credential so handleGetAssertion will populate field 4.
 	registerCred(t, s, "passkey.example.com", "Passkey Demo", "dave", true /*rk*/)
@@ -668,7 +669,8 @@ func TestGetAssertion_UserEntityUsesStringKeys(t *testing.T) {
 // cbor.Marshal does NOT sort, so this test catches any regression that
 // removes the dedicated CTAP2EncOptions encoder.
 func TestGetAssertion_ResponseIsCanonicalCBOR(t *testing.T) {
-	verifier := &fakeVerifier{nextResult: VerifyResult{OK: true}}
+	// UV, so the user entity carries name and displayName.
+	verifier := &fakeVerifier{performsUV: true, nextResult: VerifyResult{OK: true}}
 	s := newTestServer(t, verifier, &fakePinentry{})
 	registerCred(t, s, "canonical.example", "Canonical", "user", true)
 

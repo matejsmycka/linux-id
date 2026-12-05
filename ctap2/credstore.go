@@ -18,18 +18,29 @@ type StoredCredential struct {
 	DisplayName string `json:"displayName"`
 }
 
-// CredStore persists resident credentials at ~/.config/linux-id/creds.json.
+// CredStore persists resident credentials in a JSON file, by default
+// ~/.config/linux-id/creds.json.
 type CredStore struct {
 	path string
 }
 
-// NewCredStore returns a CredStore backed by ~/.config/linux-id/creds.json.
-func NewCredStore() *CredStore {
+// DefaultCredStorePath returns ~/.config/linux-id/creds.json.
+func DefaultCredStorePath() string {
 	home, err := os.UserHomeDir()
 	if err != nil {
 		home = "."
 	}
-	return &CredStore{path: filepath.Join(home, ".config", "linux-id", "creds.json")}
+	return filepath.Join(home, ".config", "linux-id", "creds.json")
+}
+
+// NewCredStore returns a CredStore backed by DefaultCredStorePath.
+func NewCredStore() *CredStore {
+	return NewCredStoreAt(DefaultCredStorePath())
+}
+
+// NewCredStoreAt returns a CredStore backed by the file at path.
+func NewCredStoreAt(path string) *CredStore {
+	return &CredStore{path: path}
 }
 
 func (cs *CredStore) load() ([]StoredCredential, error) {
