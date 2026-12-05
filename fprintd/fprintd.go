@@ -20,6 +20,32 @@ const (
 	totalDeadline = 30 * time.Second
 )
 
+const (
+	fprintBusName      = "net.reactivated.Fprint"
+	verifyStatusSignal = "net.reactivated.Fprint.Device.VerifyStatus"
+)
+
+// signalOrigin identifies the one sender and device that can report a verify result.
+// The bus also delivers signals that other clients send directly to this connection.
+type signalOrigin struct {
+	sender string
+	path   dbus.ObjectPath
+}
+
+func (o signalOrigin) accepts(sig *dbus.Signal) bool {
+	return sig.Sender == o.sender && sig.Path == o.path && sig.Name == verifyStatusSignal
+}
+
+// fprintdOrigin must run after a call to fprintd, because the bus starts fprintd on demand.
+func fprintdOrigin(conn *dbus.Conn, device dbus.ObjectPath) (signalOrigin, error) {
+	var owner string
+	call := conn.BusObject().Call("org.freedesktop.DBus.GetNameOwner", 0, fprintBusName)
+	if err := call.Store(&owner); err != nil {
+		return signalOrigin{}, fmt.Errorf("get fprintd bus owner: %w", err)
+	}
+	return signalOrigin{sender: owner, path: device}, nil
+}
+
 func drainSignals(ch <-chan *dbus.Signal) int {
 	n := 0
 	for {
@@ -44,9 +70,13 @@ type Fprintd struct {
 
 func New() *Fprintd { return &Fprintd{} }
 
-// VerifyPresence starts a fingerprint scan. If one is already in progress,
-// returns the same result channel (deduplication for browser retries).
-func (f *Fprintd) VerifyPresence() (chan Result, error) {
+// VerifyPresence starts a fingerprint scan that is stopped when ctx is done.
+// onRetry, if not nil, is called from the scan's goroutine each time a finger
+// did not match and the scan starts another attempt.
+// If a scan is already in progress, returns the same result channel
+// (deduplication for browser retries); that scan keeps the context and
+// onRetry it was started with.
+func (f *Fprintd) VerifyPresence(ctx context.Context, onRetry func()) (chan Result, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 
@@ -57,7 +87,7 @@ func (f *Fprintd) VerifyPresence() (chan Result, error) {
 	ch := make(chan Result, 1)
 	f.active = ch
 	go func() {
-		err := verifyFingerprint()
+		err := verifyFingerprint(ctx, onRetry)
 		result := Result{OK: err == nil, Error: err}
 		f.mu.Lock()
 		f.active = nil
@@ -67,7 +97,7 @@ func (f *Fprintd) VerifyPresence() (chan Result, error) {
 	return ch, nil
 }
 
-func verifyFingerprint() error {
+func verifyFingerprint(parent context.Context, onRetry func()) error {
 	conn, err := dbus.ConnectSystemBus()
 	if err != nil {
 		return err
@@ -85,6 +115,11 @@ func verifyFingerprint() error {
 	}
 
 	device := conn.Object("net.reactivated.Fprint", devices[0])
+
+	origin, err := fprintdOrigin(conn, devices[0])
+	if err != nil {
+		return err
+	}
 
 	// Subscribe to VerifyStatus signals BEFORE VerifyStart so the first
 	// status update from the sensor cannot race ahead of our channel.
@@ -110,18 +145,21 @@ func verifyFingerprint() error {
 	}
 	defer device.Call("net.reactivated.Fprint.Device.VerifyStop", 0)
 
-	ctx, cancel := context.WithTimeout(context.Background(), totalDeadline)
+	ctx, cancel := context.WithTimeout(parent, totalDeadline)
 	defer cancel()
 
 	var lastErr error
 	for attempt := 1; attempt <= maxAttempts; attempt++ {
 		if attempt > 1 {
 			log.Printf("fprintd: attempt %d/%d (previous: no-match), restarting verify", attempt, maxAttempts)
+			if onRetry != nil {
+				onRetry()
+			}
 			device.Call("net.reactivated.Fprint.Device.VerifyStop", 0)
 			select {
 			case <-time.After(attemptGap):
 			case <-ctx.Done():
-				return fmt.Errorf("fingerprint verification timed out")
+				return verifyAbandoned(ctx)
 			}
 			if err := device.Call("net.reactivated.Fprint.Device.VerifyStart", 0, "any").Err; err != nil {
 				return fmt.Errorf("VerifyStart on attempt %d: %w", attempt, err)
@@ -133,13 +171,13 @@ func verifyFingerprint() error {
 		select {
 		case <-time.After(settleDelay):
 		case <-ctx.Done():
-			return fmt.Errorf("fingerprint verification timed out")
+			return verifyAbandoned(ctx)
 		}
 		if dropped := drainSignals(sigCh); dropped > 0 {
 			log.Printf("fprintd: drained %d phantom signal(s) before attempt %d", dropped, attempt)
 		}
 
-		err := waitForVerifyResult(ctx, sigCh)
+		err := waitForVerifyResult(ctx, origin, sigCh)
 		if err == nil {
 			log.Printf("fprintd: attempt %d/%d matched", attempt, maxAttempts)
 			return nil
@@ -154,10 +192,17 @@ func verifyFingerprint() error {
 	return lastErr
 }
 
-func waitForVerifyResult(ctx context.Context, sigCh <-chan *dbus.Signal) error {
+func waitForVerifyResult(ctx context.Context, origin signalOrigin, sigCh <-chan *dbus.Signal) error {
 	for {
 		select {
-		case sig := <-sigCh:
+		case sig, open := <-sigCh:
+			if !open {
+				return fmt.Errorf("fprintd: bus connection closed")
+			}
+			if !origin.accepts(sig) {
+				log.Printf("fprintd: ignored signal %q from %q on %q", sig.Name, sig.Sender, sig.Path)
+				continue
+			}
 			if len(sig.Body) >= 2 {
 				name, _ := sig.Body[0].(string)
 				done, _ := sig.Body[1].(bool)
@@ -171,9 +216,17 @@ func waitForVerifyResult(ctx context.Context, sigCh <-chan *dbus.Signal) error {
 				return err
 			}
 		case <-ctx.Done():
-			return fmt.Errorf("fingerprint verification timed out")
+			return verifyAbandoned(ctx)
 		}
 	}
+}
+
+// verifyAbandoned reports why the scan stopped before a result arrived.
+func verifyAbandoned(ctx context.Context) error {
+	if errors.Is(ctx.Err(), context.Canceled) {
+		return fmt.Errorf("fingerprint verification cancelled: %w", ctx.Err())
+	}
+	return fmt.Errorf("fingerprint verification timed out: %w", context.DeadlineExceeded)
 }
 
 func processVerifyStatus(body []interface{}) (matched, terminal bool, err error) {

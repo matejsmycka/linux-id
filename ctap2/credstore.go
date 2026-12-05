@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"time"
 )
 
 // StoredCredential is a resident credential entry persisted to disk.
@@ -16,20 +17,40 @@ type StoredCredential struct {
 	UserID      []byte `json:"userId"`
 	UserName    string `json:"userName"`
 	DisplayName string `json:"displayName"`
+	// PublicKey is the credential public key as a COSE_Key. Credentials
+	// created before it was recorded lack it; it is then derived from the
+	// key handle.
+	PublicKey []byte `json:"publicKey,omitempty"`
+	// CredProtect is the credProtect level (1–3); 0 means absent, which is
+	// userVerificationOptional (1).
+	CredProtect int `json:"credProtect,omitempty"`
+	// Created is when the credential was made; zero when unknown.
+	Created time.Time `json:"created,omitzero"`
 }
 
-// CredStore persists resident credentials at ~/.config/linux-id/creds.json.
+// CredStore persists resident credentials in a JSON file, by default
+// ~/.config/linux-id/creds.json.
 type CredStore struct {
 	path string
 }
 
-// NewCredStore returns a CredStore backed by ~/.config/linux-id/creds.json.
-func NewCredStore() *CredStore {
+// DefaultCredStorePath returns ~/.config/linux-id/creds.json.
+func DefaultCredStorePath() string {
 	home, err := os.UserHomeDir()
 	if err != nil {
 		home = "."
 	}
-	return &CredStore{path: filepath.Join(home, ".config", "linux-id", "creds.json")}
+	return filepath.Join(home, ".config", "linux-id", "creds.json")
+}
+
+// NewCredStore returns a CredStore backed by DefaultCredStorePath.
+func NewCredStore() *CredStore {
+	return NewCredStoreAt(DefaultCredStorePath())
+}
+
+// NewCredStoreAt returns a CredStore backed by the file at path.
+func NewCredStoreAt(path string) *CredStore {
+	return &CredStore{path: path}
 }
 
 func (cs *CredStore) load() ([]StoredCredential, error) {
@@ -62,22 +83,37 @@ func (cs *CredStore) store(creds []StoredCredential) error {
 	return os.Rename(tmp, cs.path)
 }
 
-// Save appends c to the store, replacing any existing entry with the same CredID.
+// Save adds c as the newest entry.
+// Save removes each entry that has the same CredID, or the same RP and user (CTAP 2.1 §6.1.2).
 func (cs *CredStore) Save(c StoredCredential) error {
+	unlock, err := cs.lock()
+	if err != nil {
+		return err
+	}
+	defer unlock()
 	creds, err := cs.load()
 	if err != nil {
 		return err
 	}
-	for i, existing := range creds {
-		if bytes.Equal(existing.CredID, c.CredID) {
-			creds[i] = c
-			return cs.store(creds)
+	kept := make([]StoredCredential, 0, len(creds)+1)
+	for _, existing := range creds {
+		if !c.replaces(existing) {
+			kept = append(kept, existing)
 		}
 	}
-	return cs.store(append(creds, c))
+	return cs.store(append(kept, c))
 }
 
-// FindByRPID returns all credentials whose RPIDHash matches.
+func (c StoredCredential) replaces(old StoredCredential) bool {
+	if bytes.Equal(old.CredID, c.CredID) {
+		return true
+	}
+	sameRP := bytes.Equal(old.RPIDHash, c.RPIDHash)
+	sameUser := bytes.Equal(old.UserID, c.UserID)
+	return sameRP && sameUser
+}
+
+// FindByRPID returns all credentials whose RPIDHash matches. The newest entry is last.
 func (cs *CredStore) FindByRPID(rpIdHash []byte) ([]StoredCredential, error) {
 	creds, err := cs.load()
 	if err != nil {
@@ -91,4 +127,3 @@ func (cs *CredStore) FindByRPID(rpIdHash []byte) ([]StoredCredential, error) {
 	}
 	return result, nil
 }
-
