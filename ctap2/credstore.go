@@ -113,3 +113,13 @@ func (cs *CredStore) FindByRPID(rpIdHash []byte) ([]StoredCredential, error) {
 	return result, nil
 }
 
+// List returns every stored credential, oldest first.
+func (cs *CredStore) List() ([]StoredCredential, error) {
+	return cs.load()
+}
+
+// Wipe empties the store. It is used by authenticatorReset, which retires
+// every credential anyway.
+func (cs *CredStore) Wipe() error {
+	return cs.store(nil)
+}

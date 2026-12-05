@@ -89,6 +89,12 @@ To use fingerprint authentication, run:
 
 When a site requests `rk=true` (resident key), linux-id stores the credential locally at `~/.config/linux-id/creds.json`.
 
+### Reset
+
+`linux-id reset`, or the browser's "reset security key" (within 10 seconds of linux-id starting: restart the service when the browser asks you to re-insert the key, then touch the sensor), retires every credential linux-id ever created and empties the passkey list.
+
+Credential keys are bound to a credential generation: a TPM monotonic NV counter (index `0x013C1D01`) whose secret is derived inside the TPM each time it is needed. A reset increments the counter, so it cannot be undone. Credentials created by earlier linux-id versions keep working after upgrading, until the first reset retires them (recorded in NV index `0x013C1D02`).
+
 ## Future work
 
 - [ ] Add to linux distro package managers

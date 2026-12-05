@@ -5,6 +5,7 @@ const (
 	CmdMakeCredential   = 0x01
 	CmdGetAssertion     = 0x02
 	CmdGetInfo          = 0x04
+	CmdReset            = 0x07
 	CmdGetNextAssertion = 0x08
 	CmdSelection        = 0x0B
 )

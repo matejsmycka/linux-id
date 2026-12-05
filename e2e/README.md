@@ -17,3 +17,4 @@ Scripts open the device only through `fidodev.device()`.
 | Script | Covers |
 | --- | --- |
 | `test_resident.py` | transport (PING, WINK), GetInfo, several resident credentials per RP with getNextAssertion, silent `up=false` probes, error codes |
+| `test_reset.py` | authenticatorReset retires every credential; refused after the 10 s window. Needs a fresh instance |

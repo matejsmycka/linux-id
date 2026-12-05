@@ -57,6 +57,9 @@ type tokenResponder interface {
 
 func main() {
 	flag.Parse()
+	if flag.Arg(0) == "reset" {
+		os.Exit(runResetCLI(flag.Args()[1:]))
+	}
 	s := newServer()
 	s.run()
 }
@@ -248,6 +251,18 @@ type server struct {
 	// nextAssertions is only touched from the request handlers, which the
 	// transport runs one at a time.
 	nextAssertions *pendingAssertions
+
+	// gens is the backend's credential generation (generation.go); genN
+	// and genSecret are the generation this daemon last read.
+	gens      generationBackend
+	genN      uint64
+	genSecret []byte
+	// legacyRetired is whether a reset retired legacy credentials, as last
+	// read with the generation.
+	legacyRetired bool
+	// startedAt is this daemon's "power-up", which opens the reset window.
+	startedAt time.Time
+	clock     func() time.Time
 }
 
 type Signer interface {
@@ -286,14 +301,15 @@ func newServer() *server {
 		if err != nil {
 			panic(err)
 		}
-		s.signer = signer
+		s.signer, s.gens = signer, signer
 	} else if *backend == "memory" {
 		signer, err := memory.New()
 		if err != nil {
 			panic(err)
 		}
-		s.signer = signer
+		s.signer, s.gens = signer, signer
 	}
+	s.startedAt, s.clock = time.Now(), time.Now
 	return &s
 }
 
@@ -324,6 +340,7 @@ func (s *server) run() {
 // handleEvent answers one request from the transport. ctx is cancelled if the
 // host cancels the request.
 func (s *server) handleEvent(ctx context.Context, token tokenResponder, evt fidohid.AuthEvent) {
+	s.syncGeneration()
 	// Route CTAP2 (CmdCbor) events before accessing evt.Req.
 	if evt.RawCbor != nil {
 		s.handleCtap2(ctx, token, evt)
@@ -371,7 +388,7 @@ func (s *server) handleAuthenticate(parentCtx context.Context, token tokenRespon
 
 	dummySig := sha256.Sum256([]byte("meticulously-Bacardi"))
 
-	_, err := s.signer.SignASN1(keyHandle, appParam, dummySig[:])
+	_, err := s.signWithCredential(keyHandle, appParam, dummySig[:])
 	if err != nil {
 		log.Printf("invalid key: %s (key handle size: %d)", err, len(keyHandle))
 
@@ -462,7 +479,7 @@ func (s *server) handleAuthenticate(parentCtx context.Context, token tokenRespon
 	sigHash := sha256.New()
 	sigHash.Write(toSign.Bytes())
 
-	sig, err := s.signer.SignASN1(keyHandle, appParam, sigHash.Sum(nil))
+	sig, err := s.signWithCredential(keyHandle, appParam, sigHash.Sum(nil))
 	if err != nil {
 		log.Fatalf("auth sign err: %s", err)
 	}
@@ -524,7 +541,7 @@ func (s *server) handleRegister(parentCtx context.Context, token tokenResponder,
 func (s *server) registerSite(ctx context.Context, token tokenResponder, evt fidohid.AuthEvent) {
 	req := evt.Req
 
-	keyHandle, x, y, err := s.signer.RegisterKey(req.Register.ApplicationParam[:])
+	keyHandle, x, y, err := s.newCredential(req.Register.ApplicationParam[:], credOptions{})
 	if err != nil {
 		log.Printf("RegisteKey err: %s", err)
 		return
@@ -637,6 +654,8 @@ func (s *server) handleCtap2(ctx context.Context, token tokenResponder, evt fido
 		s.handleGetAssertion(ctx, token, evt, payload)
 	case ctap2.CmdGetNextAssertion:
 		s.handleGetNextAssertion(ctx, token, evt)
+	case ctap2.CmdReset:
+		s.handleReset(ctx, token, evt)
 	case ctap2.CmdSelection:
 		s.handleSelection(ctx, token, evt)
 	default:
@@ -735,9 +754,8 @@ func (s *server) handleMakeCredential(ctx context.Context, token tokenResponder,
 
 	// Check excludeList after UP: if a credential already exists for this RP, reject.
 	if len(req.ExcludeList) > 0 {
-		dummySig := sha256.Sum256([]byte("meticulously-Bacardi"))
 		for _, cred := range req.ExcludeList {
-			if _, err := s.signer.SignASN1(cred.ID, rpIdHash[:], dummySig[:]); err == nil {
+			if s.credentialExists(cred.ID, rpIdHash[:]) {
 				log.Printf("MakeCredential: credential already exists for rp=%s", req.RP.ID)
 				token.WriteCtap2Response(ctx, evt, ctap2.StatusCredentialExcluded, nil)
 				return
@@ -745,7 +763,7 @@ func (s *server) handleMakeCredential(ctx context.Context, token tokenResponder,
 		}
 	}
 
-	keyHandle, x, y, err := s.signer.RegisterKey(rpIdHash[:])
+	keyHandle, x, y, err := s.newCredential(rpIdHash[:], credOptions{})
 	if err != nil {
 		log.Printf("MakeCredential RegisterKey err: %s", err)
 		token.WriteCtap2Response(ctx, evt, ctap2.StatusOperationDenied, nil)
@@ -873,9 +891,8 @@ func (s *server) handleGetAssertion(ctx context.Context, token tokenResponder, e
 	var creds []ctap2.StoredCredential
 	if len(req.AllowList) > 0 {
 		// Validate the key handle before prompting the user.
-		dummySig := sha256.Sum256([]byte("meticulously-Bacardi"))
 		for _, cred := range req.AllowList {
-			if _, err := s.signer.SignASN1(cred.ID, rpIdHash[:], dummySig[:]); err == nil {
+			if s.credentialExists(cred.ID, rpIdHash[:]) {
 				creds = []ctap2.StoredCredential{{CredID: cred.ID}}
 				break
 			}
@@ -984,7 +1001,7 @@ func (s *server) signAssertion(cred ctap2.StoredCredential, rpIdHash [32]byte, f
 	copy(toSign[len(authDataBytes):], clientDataHash)
 	digest := sha256.Sum256(toSign)
 
-	sig, err := s.signer.SignASN1(cred.CredID, rpIdHash[:], digest[:])
+	sig, err := s.signWithCredential(cred.CredID, rpIdHash[:], digest[:])
 	if err != nil {
 		return nil, fmt.Errorf("sign: %w", err)
 	}

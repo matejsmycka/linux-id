@@ -20,6 +20,7 @@ import (
 	"github.com/matejsmycka/linux-id/ctap2"
 	"github.com/matejsmycka/linux-id/fidoauth"
 	"github.com/matejsmycka/linux-id/fidohid"
+	"github.com/matejsmycka/linux-id/memory"
 	"github.com/matejsmycka/linux-id/pinentry"
 	"github.com/matejsmycka/linux-id/statuscode"
 )
@@ -109,17 +110,24 @@ func (v *fakeVerifier) PerformsUV() bool { return v.performsUV }
 // Bypasses the existing memory backend, which has a pre-existing bug where it
 // constructs an ecdsa.PrivateKey without setting X/Y on the public key — newer
 // Go (>=1.20) rejects that during ecdsa.SignASN1.
+// fakeSigner binds each key to the application parameter it was registered
+// for, as the TPM and memory backends do.
 type fakeSigner struct {
-	mu       sync.Mutex
-	keys     map[string]*ecdsa.PrivateKey // credID-as-string → key
-	counter  uint32
+	mu      sync.Mutex
+	keys    map[string]fakeKey // key handle → key
+	counter uint32
+}
+
+type fakeKey struct {
+	priv     *ecdsa.PrivateKey
+	appParam []byte
 }
 
 func newFakeSigner() *fakeSigner {
-	return &fakeSigner{keys: make(map[string]*ecdsa.PrivateKey)}
+	return &fakeSigner{keys: make(map[string]fakeKey)}
 }
 
-func (f *fakeSigner) RegisterKey(_ []byte) ([]byte, *big.Int, *big.Int, error) {
+func (f *fakeSigner) RegisterKey(appParam []byte) ([]byte, *big.Int, *big.Int, error) {
 	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
 		return nil, nil, nil, err
@@ -129,19 +137,19 @@ func (f *fakeSigner) RegisterKey(_ []byte) ([]byte, *big.Int, *big.Int, error) {
 		return nil, nil, nil, err
 	}
 	f.mu.Lock()
-	f.keys[string(credID)] = priv
+	f.keys[string(credID)] = fakeKey{priv: priv, appParam: append([]byte(nil), appParam...)}
 	f.mu.Unlock()
 	return credID, priv.PublicKey.X, priv.PublicKey.Y, nil
 }
 
-func (f *fakeSigner) SignASN1(keyHandle, _ []byte, digest []byte) ([]byte, error) {
+func (f *fakeSigner) SignASN1(keyHandle, appParam []byte, digest []byte) ([]byte, error) {
 	f.mu.Lock()
-	priv, ok := f.keys[string(keyHandle)]
+	k, ok := f.keys[string(keyHandle)]
 	f.mu.Unlock()
-	if !ok {
+	if !ok || !bytes.Equal(k.appParam, appParam) {
 		return nil, errors.New("unknown key handle")
 	}
-	return ecdsa.SignASN1(rand.Reader, priv, digest)
+	return ecdsa.SignASN1(rand.Reader, k.priv, digest)
 }
 
 func (f *fakeSigner) Counter() uint32 {
@@ -253,7 +261,21 @@ func newTestServer(t *testing.T, verifier UserVerifier, pe pinentryClient) *serv
 		verifier: verifier,
 		signer:   newFakeSigner(),
 		cs:       ctap2.NewCredStore(),
+		gens:     testGenerations(t),
+		// started now, so authenticatorReset is accepted
+		startedAt: time.Now(),
 	}
+}
+
+// testGenerations is a memory backend's generation counter and secret
+// derivation, for servers whose signer is the fake.
+func testGenerations(t *testing.T) generationBackend {
+	t.Helper()
+	mem, err := memory.New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return mem
 }
 
 // rpIDHash returns sha256(rpID), the application parameter for a given RPID.
@@ -1551,7 +1573,7 @@ func TestRealWorld_AWSLegacyU2FAuth(t *testing.T) {
 	// Register a U2F credential first via the in-memory signer directly
 	// (handleRegister also uses pinentry, this is simpler).
 	appParam := rpIDHash("u2f.aws.amazon.com")
-	keyHandle, _, _, err := s.signer.RegisterKey(appParam[:])
+	keyHandle, _, _, err := s.newCredential(appParam[:], credOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1605,7 +1627,7 @@ func TestRealWorld_U2FBrowserPollingDedup(t *testing.T) {
 	s := newTestServer(t, verifier, pe)
 
 	appParam := rpIDHash("github.com")
-	keyHandle, _, _, _ := s.signer.RegisterKey(appParam[:])
+	keyHandle, _, _, _ := s.newCredential(appParam[:], credOptions{})
 	challenge := sha256.Sum256([]byte("retry-challenge"))
 	authReq := &fidoauth.AuthenticatorRequest{
 		Command: fidoauth.CmdAuthenticate,
@@ -1664,7 +1686,7 @@ func TestRealWorld_U2FUserCancel(t *testing.T) {
 	s := newTestServer(t, verifier, pe)
 
 	appParam := rpIDHash("vault.bitwarden.com")
-	keyHandle, _, _, _ := s.signer.RegisterKey(appParam[:])
+	keyHandle, _, _, _ := s.newCredential(appParam[:], credOptions{})
 	authReq := &fidoauth.AuthenticatorRequest{
 		Command: fidoauth.CmdAuthenticate,
 		Authenticate: &fidoauth.AuthenticatorAuthReq{
@@ -1690,7 +1712,7 @@ func TestRealWorld_U2FCheckOnly(t *testing.T) {
 	s := newTestServer(t, verifier, pe)
 
 	appParam := rpIDHash("u2f.bin.coffee")
-	keyHandle, _, _, _ := s.signer.RegisterKey(appParam[:])
+	keyHandle, _, _, _ := s.newCredential(appParam[:], credOptions{})
 	authReq := &fidoauth.AuthenticatorRequest{
 		Command: fidoauth.CmdAuthenticate,
 		Authenticate: &fidoauth.AuthenticatorAuthReq{
