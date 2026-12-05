@@ -207,3 +207,19 @@ func TestProcessVerifyStatus_NoPanicOnAnyBody(t *testing.T) {
 		}()
 	}
 }
+
+// A scan stopped by its context says whether the host cancelled it or it
+// timed out, so callers can answer the request accordingly.
+func TestVerifyAbandoned(t *testing.T) {
+	cancelled, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := verifyAbandoned(cancelled); !errors.Is(err, context.Canceled) {
+		t.Errorf("cancelled: %v", err)
+	}
+	expired, cancel2 := context.WithTimeout(context.Background(), 0)
+	defer cancel2()
+	<-expired.Done()
+	if err := verifyAbandoned(expired); !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("timed out: %v", err)
+	}
+}

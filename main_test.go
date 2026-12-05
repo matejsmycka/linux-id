@@ -81,11 +81,13 @@ type fakeVerifier struct {
 	nextResult VerifyResult
 	startErr   error
 	blockUntil chan struct{}
+	lastCtx    context.Context
 }
 
-func (v *fakeVerifier) VerifyUser(prompt string) (<-chan VerifyResult, error) {
+func (v *fakeVerifier) VerifyUser(ctx context.Context, req VerifyRequest) (<-chan VerifyResult, error) {
+	v.lastCtx = ctx
 	v.callCount++
-	v.prompts = append(v.prompts, prompt)
+	v.prompts = append(v.prompts, req.Prompt)
 	if v.startErr != nil {
 		return nil, v.startErr
 	}
@@ -436,7 +438,7 @@ func TestCachingVerifier_CachesRecentSuccess(t *testing.T) {
 	inner := &fakeVerifier{nextResult: VerifyResult{OK: true}}
 	v := newCachingVerifier(inner)
 
-	ch1, err := v.VerifyUser("first")
+	ch1, err := v.VerifyUser(context.Background(), VerifyRequest{RPID: "rp.example", Prompt: "first"})
 	if err != nil {
 		t.Fatalf("first VerifyUser: %s", err)
 	}
@@ -447,7 +449,7 @@ func TestCachingVerifier_CachesRecentSuccess(t *testing.T) {
 		t.Fatalf("after first call, inner.callCount = %d, want 1", inner.callCount)
 	}
 
-	ch2, err := v.VerifyUser("first")
+	ch2, err := v.VerifyUser(context.Background(), VerifyRequest{RPID: "rp.example", Prompt: "first"})
 	if err != nil {
 		t.Fatalf("second VerifyUser: %s", err)
 	}
@@ -463,12 +465,12 @@ func TestCachingVerifier_DoesNotCacheFailure(t *testing.T) {
 	inner := &fakeVerifier{nextResult: VerifyResult{OK: false}}
 	v := newCachingVerifier(inner)
 
-	ch1, _ := v.VerifyUser("a")
+	ch1, _ := v.VerifyUser(context.Background(), VerifyRequest{RPID: "rp.example", Prompt: "a"})
 	if r := <-ch1; r.OK {
 		t.Fatalf("first result must not be OK; got %+v", r)
 	}
 
-	ch2, _ := v.VerifyUser("b")
+	ch2, _ := v.VerifyUser(context.Background(), VerifyRequest{RPID: "rp.example", Prompt: "b"})
 	if r := <-ch2; r.OK {
 		t.Errorf("second result must not be OK from cache after a failure; got %+v", r)
 	}
@@ -484,7 +486,7 @@ func TestCachingVerifier_CacheExpires(t *testing.T) {
 	now := time.Now()
 	v.now = func() time.Time { return now }
 
-	ch1, _ := v.VerifyUser("a")
+	ch1, _ := v.VerifyUser(context.Background(), VerifyRequest{RPID: "rp.example", Prompt: "a"})
 	<-ch1
 	if inner.callCount != 1 {
 		t.Fatalf("after first call, inner.callCount = %d, want 1", inner.callCount)
@@ -492,7 +494,7 @@ func TestCachingVerifier_CacheExpires(t *testing.T) {
 
 	now = now.Add(2 * uvCacheTTL)
 
-	ch2, _ := v.VerifyUser("a")
+	ch2, _ := v.VerifyUser(context.Background(), VerifyRequest{RPID: "rp.example", Prompt: "a"})
 	<-ch2
 	if inner.callCount != 2 {
 		t.Errorf("expired cache should not short-circuit; inner.callCount = %d, want 2", inner.callCount)
@@ -1884,5 +1886,8 @@ func TestGetAssertion_HostCancel(t *testing.T) {
 	if got := resp.lastCtap2().status; got != ctap2.StatusKeepaliveCancel {
 		t.Fatalf("expected StatusKeepaliveCancel (0x%02x), got 0x%02x",
 			ctap2.StatusKeepaliveCancel, got)
+	}
+	if verifier.lastCtx == nil || verifier.lastCtx.Err() == nil {
+		t.Fatal("verifier context was not cancelled, so a fingerprint scan would keep running")
 	}
 }
