@@ -20,6 +20,32 @@ const (
 	totalDeadline = 30 * time.Second
 )
 
+const (
+	fprintBusName      = "net.reactivated.Fprint"
+	verifyStatusSignal = "net.reactivated.Fprint.Device.VerifyStatus"
+)
+
+// signalOrigin identifies the one sender and device that can report a verify result.
+// The bus also delivers signals that other clients send directly to this connection.
+type signalOrigin struct {
+	sender string
+	path   dbus.ObjectPath
+}
+
+func (o signalOrigin) accepts(sig *dbus.Signal) bool {
+	return sig.Sender == o.sender && sig.Path == o.path && sig.Name == verifyStatusSignal
+}
+
+// fprintdOrigin must run after a call to fprintd, because the bus starts fprintd on demand.
+func fprintdOrigin(conn *dbus.Conn, device dbus.ObjectPath) (signalOrigin, error) {
+	var owner string
+	call := conn.BusObject().Call("org.freedesktop.DBus.GetNameOwner", 0, fprintBusName)
+	if err := call.Store(&owner); err != nil {
+		return signalOrigin{}, fmt.Errorf("get fprintd bus owner: %w", err)
+	}
+	return signalOrigin{sender: owner, path: device}, nil
+}
+
 func drainSignals(ch <-chan *dbus.Signal) int {
 	n := 0
 	for {
@@ -86,6 +112,11 @@ func verifyFingerprint() error {
 
 	device := conn.Object("net.reactivated.Fprint", devices[0])
 
+	origin, err := fprintdOrigin(conn, devices[0])
+	if err != nil {
+		return err
+	}
+
 	// Subscribe to VerifyStatus signals BEFORE VerifyStart so the first
 	// status update from the sensor cannot race ahead of our channel.
 	// Scoping by sender + object path keeps the match strict.
@@ -139,7 +170,7 @@ func verifyFingerprint() error {
 			log.Printf("fprintd: drained %d phantom signal(s) before attempt %d", dropped, attempt)
 		}
 
-		err := waitForVerifyResult(ctx, sigCh)
+		err := waitForVerifyResult(ctx, origin, sigCh)
 		if err == nil {
 			log.Printf("fprintd: attempt %d/%d matched", attempt, maxAttempts)
 			return nil
@@ -154,10 +185,17 @@ func verifyFingerprint() error {
 	return lastErr
 }
 
-func waitForVerifyResult(ctx context.Context, sigCh <-chan *dbus.Signal) error {
+func waitForVerifyResult(ctx context.Context, origin signalOrigin, sigCh <-chan *dbus.Signal) error {
 	for {
 		select {
-		case sig := <-sigCh:
+		case sig, open := <-sigCh:
+			if !open {
+				return fmt.Errorf("fprintd: bus connection closed")
+			}
+			if !origin.accepts(sig) {
+				log.Printf("fprintd: ignored signal %q from %q on %q", sig.Name, sig.Sender, sig.Path)
+				continue
+			}
 			if len(sig.Body) >= 2 {
 				name, _ := sig.Body[0].(string)
 				done, _ := sig.Body[1].(bool)
