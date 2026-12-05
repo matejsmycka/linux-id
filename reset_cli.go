@@ -14,7 +14,7 @@ import (
 const resetUsage = `usage: linux-id [--credstore FILE] reset [-y]
 
 Erase this authenticator: every passkey and security key credential it ever
-created stops working and the passkey list is emptied.
+created stops working, the passkey list is emptied and the PIN is removed.
 A running linux-id service notices and drops its tokens too. Asks for
 confirmation unless -y is given.
 `
@@ -36,6 +36,7 @@ func runResetCLI(args []string) int {
 	return resetCLI{
 		gens:   t,
 		cs:     ctap2.NewCredStoreAt(*credStorePath),
+		pin:    pinStoreNextTo(*credStorePath, t),
 		stdin:  os.Stdin,
 		stdout: os.Stdout,
 		stderr: os.Stderr,
@@ -45,6 +46,7 @@ func runResetCLI(args []string) int {
 type resetCLI struct {
 	gens           generationBackend
 	cs             *ctap2.CredStore
+	pin            *pinStore
 	stdin          io.Reader
 	stdout, stderr io.Writer
 }
@@ -68,7 +70,7 @@ func (c resetCLI) run(args []string) int {
 		if creds, err := c.cs.List(); err == nil {
 			n = fmt.Sprintf("its %d stored", len(creds))
 		}
-		fmt.Fprintf(c.stdout, "Reset linux-id? All credentials it created, including %s passkeys, stop working for good.\n", n)
+		fmt.Fprintf(c.stdout, "Reset linux-id? All credentials it created, including %s passkeys, stop working for good, and the PIN is removed.\n", n)
 		fmt.Fprint(c.stdout, "Type 'reset' to continue: ")
 		answer, _ := bufio.NewReader(c.stdin).ReadString('\n')
 		if strings.TrimSpace(strings.ToLower(answer)) != "reset" {
@@ -76,11 +78,11 @@ func (c resetCLI) run(args []string) int {
 			return 1
 		}
 	}
-	err := resetStores(c.gens, c.cs)
+	err := resetStores(c.gens, c.cs, c.pin)
 	if err != nil {
 		fmt.Fprintln(c.stderr, "reset:", err)
 		return 1
 	}
-	fmt.Fprintln(c.stdout, "linux-id reset: all credentials retired, passkey list emptied")
+	fmt.Fprintln(c.stdout, "linux-id reset: all credentials retired, passkey list emptied, PIN removed")
 	return 0
 }

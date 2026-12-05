@@ -2,6 +2,7 @@
 import os, time
 from fidodev import device
 from fido2.ctap2 import Ctap2
+from fido2.ctap2.pin import ClientPin
 from fido2.ctap import CtapError
 
 ctap = Ctap2(device())
@@ -12,11 +13,15 @@ cdh = os.urandom(32)
 rk = ctap.make_credential(cdh, {"id": "reset.example"}, {"id": b"u", "name": "u"}, alg, options={"rk": True})
 nrk = ctap.make_credential(cdh, {"id": "reset.example"}, {"id": b"v", "name": "v"}, alg)
 ids = [rk.auth_data.credential_data.credential_id, nrk.auth_data.credential_data.credential_id]
-ok("two credentials before the reset")
+ClientPin(ctap).set_pin("4711")
+assert ctap.get_info().options["clientPin"]
+ok("two credentials and a PIN before the reset")
 
 ctap.reset()
 ok("reset accepted within the window")
 
+info = ctap.get_info()
+assert not info.options["clientPin"], info.options; ok("PIN removed")
 for cid in ids:
     try:
         ctap.get_assertion("reset.example", cdh, allow_list=[{"type": "public-key", "id": cid}])

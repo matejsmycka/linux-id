@@ -11,6 +11,7 @@ import (
 
 	"github.com/matejsmycka/linux-id/ctap2"
 	"github.com/matejsmycka/linux-id/fidohid"
+	"github.com/telesma-app/ctap/protocol"
 )
 
 func assertWith(t *testing.T, s *server, rpID string, credID []byte) byte {
@@ -36,6 +37,12 @@ func TestReset_RetiresEveryCredential(t *testing.T) {
 	s := newTestServer(t, v, &fakePinentry{})
 	nonResident := registerCred(t, s, "a.example", "A", "alice", false)
 	resident := registerCred(t, s, "b.example", "B", "bob", true)
+	if err := s.pin.set(bytes.Repeat([]byte{1}, 16)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.pinuv.IssueToken(protocol.PermissionGetAssertion, "", true, true); err != nil {
+		t.Fatal(err)
+	}
 
 	calls := v.callCount
 	if got := ctapReset(t, s); got != ctap2.StatusOK {
@@ -43,6 +50,9 @@ func TestReset_RetiresEveryCredential(t *testing.T) {
 	}
 	if v.callCount != calls+1 {
 		t.Error("reset did not ask the user")
+	}
+	if !v.lastReq.Fresh {
+		t.Error("reset verification could be served from the cache")
 	}
 
 	// The credential IDs a relying party still holds no longer sign.
@@ -57,6 +67,12 @@ func TestReset_RetiresEveryCredential(t *testing.T) {
 	}
 	if creds, _ := s.cs.List(); len(creds) != 0 {
 		t.Errorf("%d credentials left in the store", len(creds))
+	}
+	if s.pin.isSet() {
+		t.Error("PIN survived the reset")
+	}
+	if s.pinuv.UserVerified() {
+		t.Error("pinUvAuthToken survived the reset")
 	}
 
 	// New credentials work.
@@ -102,17 +118,19 @@ func TestReset_NeedsTheUser(t *testing.T) {
 	}
 }
 
-// `linux-id reset` works on the files and the TPM; the running daemon
-// notices the new generation on its next request.
+// `linux-id reset` works on the files; the running daemon notices the new
+// generation on its next request and drops its tokens.
 func TestResetCLI_ReachesRunningDaemon(t *testing.T) {
 	v := &fakeVerifier{performsUV: true, nextResult: VerifyResult{OK: true}}
 	s := newTestServer(t, v, &fakePinentry{})
 	cred := registerCred(t, s, "a.example", "A", "alice", true)
 	s.syncGeneration()
-	before := s.genN
+	if _, err := s.pinuv.IssueToken(protocol.PermissionGetAssertion, "", true, true); err != nil {
+		t.Fatal(err)
+	}
 
 	var out, errOut bytes.Buffer
-	cli := resetCLI{gens: s.gens, cs: s.cs,
+	cli := resetCLI{gens: s.gens, cs: s.cs, pin: s.pin,
 		stdin: strings.NewReader("no\n"), stdout: &out, stderr: &errOut}
 	if code := cli.run(nil); code == 0 {
 		t.Fatal("reset without confirmation")
@@ -126,8 +144,8 @@ func TestResetCLI_ReachesRunningDaemon(t *testing.T) {
 		t.Fatalf("reset: %d: %s", code, errOut.String())
 	}
 	s.handleEvent(context.Background(), &fakeResponder{}, fidohid.AuthEvent{RawCbor: []byte{ctap2.CmdGetInfo}})
-	if s.genN == before {
-		t.Error("daemon did not notice the CLI reset")
+	if s.pinuv.UserVerified() {
+		t.Error("daemon kept its token after a CLI reset")
 	}
 	if got := assertWith(t, s, "a.example", cred); got != ctap2.StatusNoCredentials {
 		t.Errorf("credential after CLI reset: 0x%02x", got)

@@ -22,6 +22,7 @@ import (
 	"github.com/matejsmycka/linux-id/fidohid"
 	"github.com/matejsmycka/linux-id/memory"
 	"github.com/matejsmycka/linux-id/pinentry"
+	"github.com/matejsmycka/linux-id/pinuv"
 	"github.com/matejsmycka/linux-id/statuscode"
 )
 
@@ -83,10 +84,12 @@ type fakeVerifier struct {
 	startErr   error
 	blockUntil chan struct{}
 	lastCtx    context.Context
+	lastReq    VerifyRequest
 }
 
 func (v *fakeVerifier) VerifyUser(ctx context.Context, req VerifyRequest) (<-chan VerifyResult, error) {
 	v.lastCtx = ctx
+	v.lastReq = req
 	v.callCount++
 	v.prompts = append(v.prompts, req.Prompt)
 	if v.startErr != nil {
@@ -256,11 +259,17 @@ func (p *fakePinentry) release() {
 func newTestServer(t *testing.T, verifier UserVerifier, pe pinentryClient) *server {
 	t.Helper()
 	t.Setenv("HOME", t.TempDir())
+	pu, err := pinuv.New()
+	if err != nil {
+		t.Fatal(err)
+	}
 	return &server{
 		pe:       pe,
 		verifier: verifier,
 		signer:   newFakeSigner(),
 		cs:       ctap2.NewCredStore(),
+		pinuv:    pu,
+		pin:      testPINStore(t),
 		gens:     testGenerations(t),
 		// started now, so authenticatorReset is accepted
 		startedAt: time.Now(),

@@ -26,9 +26,11 @@ import (
 	"github.com/matejsmycka/linux-id/fprintd"
 	"github.com/matejsmycka/linux-id/memory"
 	"github.com/matejsmycka/linux-id/pinentry"
+	"github.com/matejsmycka/linux-id/pinuv"
 	"github.com/matejsmycka/linux-id/sitesignatures"
 	"github.com/matejsmycka/linux-id/statuscode"
 	"github.com/matejsmycka/linux-id/tpm"
+	"github.com/telesma-app/ctap/protocol"
 )
 
 var backend = flag.String("backend", "tpm", "tpm|memory")
@@ -69,6 +71,10 @@ type VerifyFailureReason int
 const (
 	ReasonUnspecified VerifyFailureReason = iota
 	ReasonNoMatch
+	// ReasonUnavailable: the verifier itself is unusable (no sensor,
+	// D-Bus or device error), as opposed to the user failing or not
+	// answering in time.
+	ReasonUnavailable
 )
 
 type VerifyResult struct {
@@ -103,6 +109,11 @@ type VerifyRequest struct {
 	// Prompt is the text shown to the user by verifiers with a dialog of
 	// their own (pinentry).
 	Prompt string
+
+	// Fresh requires a new gesture from the user: a cached verification
+	// must not answer it. Set when the answer tells the platform that the
+	// user chose this authenticator.
+	Fresh bool
 }
 
 // testVerifiers holds extra --auth modes compiled in by test-only build tags.
@@ -135,8 +146,14 @@ func (v *fprintdVerifier) VerifyUser(ctx context.Context, _ VerifyRequest) (<-ch
 	go func() {
 		r := <-ch
 		result := VerifyResult{OK: r.OK, Error: r.Error}
-		if !r.OK && errors.Is(r.Error, fprintd.ErrNoMatch) {
+		switch {
+		case r.OK:
+		case errors.Is(r.Error, fprintd.ErrNoMatch):
 			result.Reason = ReasonNoMatch
+		case r.Error != nil && !errors.Is(r.Error, context.Canceled) && !errors.Is(r.Error, context.DeadlineExceeded):
+			// No device, D-Bus or start failure: the platform should
+			// fall back to the PIN rather than ask for the finger again.
+			result.Reason = ReasonUnavailable
 		}
 		out <- result
 	}()
@@ -166,7 +183,7 @@ type cachingVerifier struct {
 func (v *cachingVerifier) hasFreshApproval(req VerifyRequest) bool {
 	v.mu.Lock()
 	defer v.mu.Unlock()
-	if v.lastOK.IsZero() || req.RPID == "" || req.RPID != v.lastSeen.RPID || req.Prompt != v.lastSeen.Prompt {
+	if v.lastOK.IsZero() || req.Fresh || req.RPID == "" || req.RPID != v.lastSeen.RPID || req.Prompt != v.lastSeen.Prompt {
 		return false
 	}
 	return v.now().Sub(v.lastOK) < v.ttl
@@ -247,6 +264,10 @@ type server struct {
 	verifier UserVerifier   // CTAP2 — configured via --auth flag
 	signer   Signer
 	cs       *ctap2.CredStore
+	pinuv    *pinuv.State
+	pin      *pinStore      // CTAP PIN, the fallback to the fingerprint
+	uv       uvRetryCounter // built-in UV retries for this power cycle
+	presence UserVerifier   // asks for presence when the verifier is unusable; may be nil
 
 	// nextAssertions is only touched from the request handlers, which the
 	// transport runs one at a time.
@@ -278,10 +299,17 @@ func newServer() *server {
 		cs: ctap2.NewCredStoreAt(*credStorePath),
 	}
 
+	pu, err := pinuv.New()
+	if err != nil {
+		log.Fatalf("pin/uv state: %s", err)
+	}
+	s.pinuv = pu
+
 	var inner UserVerifier
 	switch *auth {
 	case "fprintd":
 		inner = &fprintdVerifier{fp: fprintd.New()}
+		s.presence = &pinentryVerifier{pe: pe}
 	case "pinentry":
 		inner = &pinentryVerifier{pe: pe}
 	default:
@@ -302,12 +330,14 @@ func newServer() *server {
 			panic(err)
 		}
 		s.signer, s.gens = signer, signer
+		s.pin = pinStoreNextTo(*credStorePath, signer)
 	} else if *backend == "memory" {
 		signer, err := memory.New()
 		if err != nil {
 			panic(err)
 		}
 		s.signer, s.gens = signer, signer
+		s.pin = pinStoreNextTo(*credStorePath, signer)
 	}
 	s.startedAt, s.clock = time.Now(), time.Now
 	return &s
@@ -594,13 +624,20 @@ const userActionTimeout = 35 * time.Second
 // that ends with the request, so a host cancel stops a fingerprint scan. It
 // returns StatusOK on success, or the CTAP2 status to answer the request with.
 func (s *server) awaitUser(ctx context.Context, evt fidohid.AuthEvent, req VerifyRequest) byte {
+	_, status := s.awaitResult(ctx, evt, s.verifier, req)
+	return status
+}
+
+// awaitResult is awaitUser with verifier v, also returning the verifier's
+// result so callers can tell a no-match from an unusable verifier.
+func (s *server) awaitResult(ctx context.Context, evt fidohid.AuthEvent, v UserVerifier, req VerifyRequest) (VerifyResult, byte) {
 	ctx, cancel := context.WithTimeout(ctx, userActionTimeout)
 	defer cancel()
 
-	resultCh, err := s.verifier.VerifyUser(ctx, req)
+	resultCh, err := v.VerifyUser(ctx, req)
 	if err != nil {
 		log.Printf("verifier err: %s", err)
-		return ctap2.StatusOperationDenied
+		return VerifyResult{Reason: ReasonUnavailable, Error: err}, ctap2.StatusOperationDenied
 	}
 	evt.SetKeepalive(fidohid.KeepaliveUPNeeded)
 	defer evt.SetKeepalive(fidohid.KeepaliveProcessing)
@@ -608,7 +645,7 @@ func (s *server) awaitUser(ctx context.Context, evt fidohid.AuthEvent, req Verif
 	select {
 	case result := <-resultCh:
 		if result.OK {
-			return ctap2.StatusOK
+			return result, ctap2.StatusOK
 		}
 		if result.Error != nil {
 			log.Printf("verifier result err: %s", result.Error)
@@ -616,11 +653,11 @@ func (s *server) awaitUser(ctx context.Context, evt fidohid.AuthEvent, req Verif
 		if ctx.Err() != nil {
 			// The verifier gave up because the request was cancelled or
 			// timed out; report that rather than its error.
-			return statusForDone(ctx)
+			return result, statusForDone(ctx)
 		}
-		return statusForFailure(result)
+		return result, statusForFailure(result)
 	case <-ctx.Done():
-		return statusForDone(ctx)
+		return VerifyResult{Error: ctx.Err()}, statusForDone(ctx)
 	}
 }
 
@@ -654,6 +691,8 @@ func (s *server) handleCtap2(ctx context.Context, token tokenResponder, evt fido
 		s.handleGetAssertion(ctx, token, evt, payload)
 	case ctap2.CmdGetNextAssertion:
 		s.handleGetNextAssertion(ctx, token, evt)
+	case ctap2.CmdClientPIN:
+		s.handleClientPIN(ctx, token, evt, payload)
 	case ctap2.CmdReset:
 		s.handleReset(ctx, token, evt)
 	case ctap2.CmdSelection:
@@ -677,6 +716,10 @@ func (s *server) handleGetInfo(ctx context.Context, token tokenResponder, evt fi
 		"rk": true,
 		"up": true,
 		"uv": s.verifier.PerformsUV(),
+		// Platforms get a pinUvAuthToken via the fingerprint or the PIN.
+		"pinUvAuthToken":   true,
+		"clientPin":        s.pin.isSet(),
+		"makeCredUvNotRqd": true,
 	}
 
 	response := map[int]interface{}{
@@ -684,9 +727,12 @@ func (s *server) handleGetInfo(ctx context.Context, token tokenResponder, evt fi
 		3:  make([]byte, 16), // AAGUID: 16 zero bytes (uncertified)
 		4:  options,
 		5:  1200, // maxMsgSize
+		6:  pinuv.Supported,
 		7:  maxCredentialCountInList,
 		9:  []string{"usb"},
 		10: []map[string]interface{}{{"type": "public-key", "alg": -7}},
+		12: false,        // forcePINChange
+		13: minPINLength, // in Unicode code points
 	}
 	encoded, err := ctap2Enc.Marshal(response)
 	if err != nil {
@@ -711,6 +757,22 @@ func (s *server) handleMakeCredential(ctx context.Context, token tokenResponder,
 	if len(req.ClientDataHash) != 32 {
 		log.Printf("MakeCredential: invalid clientDataHash length %d", len(req.ClientDataHash))
 		token.WriteCtap2Response(ctx, evt, ctap2.StatusInvalidCbor, nil)
+		return
+	}
+
+	userAuth := userAuthRequest{
+		verify:         VerifyRequest{RPID: req.RP.ID, Prompt: "FIDO2 Register: " + req.RP.ID},
+		permission:     protocol.PermissionMakeCredential,
+		clientDataHash: req.ClientDataHash,
+		pinUvAuthParam: req.PinUvAuthParam,
+		protocol:       req.PinUvAuthProtocol,
+		wantUP:         true,
+		wantUV:         req.Options != nil && req.Options.UV,
+		discoverable:   req.Options != nil && req.Options.RK,
+	}
+	tokenFlags, status := s.checkPinUvAuthParam(ctx, evt, userAuth)
+	if status != ctap2.StatusOK {
+		token.WriteCtap2Response(ctx, evt, status, nil)
 		return
 	}
 
@@ -747,7 +809,8 @@ func (s *server) handleMakeCredential(ctx context.Context, token tokenResponder,
 	// Per spec §6.1: user presence MUST be obtained before checking excludeList.
 	// Checking after UP prevents timing attacks that reveal credential existence
 	// without user consent.
-	if status := s.awaitUser(ctx, evt, VerifyRequest{RPID: req.RP.ID, Prompt: "FIDO2 Register: " + req.RP.ID}); status != ctap2.StatusOK {
+	userFlags, status := s.authorizeUser(ctx, evt, userAuth, tokenFlags)
+	if status != ctap2.StatusOK {
 		token.WriteCtap2Response(ctx, evt, status, nil)
 		return
 	}
@@ -790,11 +853,8 @@ func (s *server) handleMakeCredential(ctx context.Context, token tokenResponder,
 	}
 
 	// authenticatorData: rpIdHash(32) | flags(1) | signCount(4) | AAGUID(16) | credIdLen(2) | credId | coseKey
-	// UV flag is set only when the verifier actually verified the user's identity.
-	authFlags := ctap2.AuthFlagUP | ctap2.AuthFlagAT
-	if s.verifier.PerformsUV() {
-		authFlags |= ctap2.AuthFlagUV
-	}
+	// UV flag is set only when the user's identity was actually verified.
+	authFlags := userFlags | ctap2.AuthFlagAT
 
 	var authDataBuf bytes.Buffer
 	authDataBuf.Write(rpIdHash[:])
@@ -885,6 +945,21 @@ func (s *server) handleGetAssertion(ctx context.Context, token tokenResponder, e
 		return
 	}
 
+	userAuth := userAuthRequest{
+		verify:         VerifyRequest{RPID: req.RPID, Prompt: "FIDO2 Authenticate: " + req.RPID},
+		permission:     protocol.PermissionGetAssertion,
+		clientDataHash: req.ClientDataHash,
+		pinUvAuthParam: req.PinUvAuthParam,
+		protocol:       req.PinUvAuthProtocol,
+		wantUP:         wantUP,
+		wantUV:         wantUV,
+	}
+	tokenFlags, status := s.checkPinUvAuthParam(ctx, evt, userAuth)
+	if status != ctap2.StatusOK {
+		token.WriteCtap2Response(ctx, evt, status, nil)
+		return
+	}
+
 	rpIdHash := sha256.Sum256([]byte(req.RPID))
 
 	// Resolve credentials: allowList takes priority over resident credentials.
@@ -921,17 +996,11 @@ func (s *server) handleGetAssertion(ctx context.Context, token tokenResponder, e
 	}
 
 	// authenticatorData flags: UP only when the user was actually asked, UV
-	// only when the verifier actually verified the user's identity.
-	var authFlags byte
-	if wantUP || wantUV {
-		if status := s.awaitUser(ctx, evt, VerifyRequest{RPID: req.RPID, Prompt: "FIDO2 Authenticate: " + req.RPID}); status != ctap2.StatusOK {
-			token.WriteCtap2Response(ctx, evt, status, nil)
-			return
-		}
-		authFlags = ctap2.AuthFlagUP
-		if s.verifier.PerformsUV() {
-			authFlags |= ctap2.AuthFlagUV
-		}
+	// only when the user's identity was actually verified.
+	authFlags, status := s.authorizeUser(ctx, evt, userAuth, tokenFlags)
+	if status != ctap2.StatusOK {
+		token.WriteCtap2Response(ctx, evt, status, nil)
+		return
 	}
 
 	numberOfCredentials := 0
