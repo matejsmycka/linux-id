@@ -29,6 +29,7 @@ func (s *server) handleReset(ctx context.Context, token tokenResponder, evt fido
 	// the enrolled finger can erase the passkeys.
 	status := s.awaitUser(ctx, evt, VerifyRequest{
 		Prompt: "FIDO2: RESET linux-id, erasing all passkeys and the PIN",
+		Action: ActionReset,
 		Fresh:  true,
 	})
 	if status != ctap2.StatusOK {

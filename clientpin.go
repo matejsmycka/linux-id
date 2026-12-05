@@ -115,12 +115,12 @@ func (s *server) tokenUsingUV(ctx context.Context, evt fidohid.AuthEvent, req pr
 	// authenticator, so it must never come from the verification cache. A
 	// cached answer made Chrome send a step-up GetAssertion meant for a phone
 	// passkey here, with no touch at all, and fail it.
-	vreq := VerifyRequest{RPID: req.RPID, Prompt: "FIDO2: unlock linux-id", Fresh: true}
+	vreq := VerifyRequest{RPID: req.RPID, Prompt: "FIDO2: unlock linux-id", Action: ActionManage, Fresh: true}
 	switch {
 	case req.Permissions&protocol.PermissionMakeCredential != 0:
-		vreq.Prompt = "FIDO2 Register: " + req.RPID
+		vreq.Action, vreq.Prompt = ActionRegister, "FIDO2 Register: "+req.RPID
 	case req.Permissions&protocol.PermissionGetAssertion != 0:
-		vreq.Prompt = "FIDO2 Authenticate: " + req.RPID
+		vreq.Action, vreq.Prompt = ActionSignIn, "FIDO2 Authenticate: "+req.RPID
 	}
 	if s.uvBlocked() {
 		return ctap2.StatusUVBlocked
@@ -186,7 +186,7 @@ func (s *server) checkPinUvAuthParam(ctx context.Context, evt fidohid.AuthEvent,
 	if len(r.pinUvAuthParam) == 0 {
 		// The platform wants the user to pick this authenticator. Wait
 		// for presence, then report whether a PIN is set.
-		if status := s.awaitPresence(ctx, evt, VerifyRequest{Prompt: "FIDO2: select linux-id"}); status != ctap2.StatusOK {
+		if status := s.awaitPresence(ctx, evt, VerifyRequest{Prompt: "FIDO2: select linux-id", Action: ActionSelect}); status != ctap2.StatusOK {
 			return 0, status
 		}
 		if s.pin.isSet() {

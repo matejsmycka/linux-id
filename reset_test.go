@@ -51,8 +51,8 @@ func TestReset_RetiresEveryCredential(t *testing.T) {
 	if v.callCount != calls+1 {
 		t.Error("reset did not ask the user")
 	}
-	if !v.lastReq.Fresh {
-		t.Error("reset verification could be served from the cache")
+	if req := v.lastReq; !req.Fresh || req.Action != ActionReset {
+		t.Errorf("reset verification request = %+v, want fresh ActionReset", req)
 	}
 
 	// The credential IDs a relying party still holds no longer sign.

@@ -71,10 +71,12 @@ type Fprintd struct {
 func New() *Fprintd { return &Fprintd{} }
 
 // VerifyPresence starts a fingerprint scan that is stopped when ctx is done.
-// If one is already in progress, returns the same result channel
-// (deduplication for browser retries); that scan keeps the context it was
-// started with.
-func (f *Fprintd) VerifyPresence(ctx context.Context) (chan Result, error) {
+// onRetry, if not nil, is called from the scan's goroutine each time a finger
+// did not match and the scan starts another attempt.
+// If a scan is already in progress, returns the same result channel
+// (deduplication for browser retries); that scan keeps the context and
+// onRetry it was started with.
+func (f *Fprintd) VerifyPresence(ctx context.Context, onRetry func()) (chan Result, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 
@@ -85,7 +87,7 @@ func (f *Fprintd) VerifyPresence(ctx context.Context) (chan Result, error) {
 	ch := make(chan Result, 1)
 	f.active = ch
 	go func() {
-		err := verifyFingerprint(ctx)
+		err := verifyFingerprint(ctx, onRetry)
 		result := Result{OK: err == nil, Error: err}
 		f.mu.Lock()
 		f.active = nil
@@ -95,7 +97,7 @@ func (f *Fprintd) VerifyPresence(ctx context.Context) (chan Result, error) {
 	return ch, nil
 }
 
-func verifyFingerprint(parent context.Context) error {
+func verifyFingerprint(parent context.Context, onRetry func()) error {
 	conn, err := dbus.ConnectSystemBus()
 	if err != nil {
 		return err
@@ -150,6 +152,9 @@ func verifyFingerprint(parent context.Context) error {
 	for attempt := 1; attempt <= maxAttempts; attempt++ {
 		if attempt > 1 {
 			log.Printf("fprintd: attempt %d/%d (previous: no-match), restarting verify", attempt, maxAttempts)
+			if onRetry != nil {
+				onRetry()
+			}
 			device.Call("net.reactivated.Fprint.Device.VerifyStop", 0)
 			select {
 			case <-time.After(attemptGap):

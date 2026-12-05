@@ -85,6 +85,8 @@ To use fingerprint authentication, run:
 
 `fprintd` must be installed and your fingerprint enrolled via `fprintd-enroll`.
 
+With `--notify`, linux-id also shows a desktop notification naming the site while it waits for the finger, with a Cancel button. Browsers show their own prompt, so it is off by default; it helps clients that show nothing, such as ssh.
+
 ### PIN
 
 The fingerprint is the everyday check; a CTAP PIN is the fallback when the finger is not recognised or the sensor is unavailable. Chrome's passkey management (Settings → Privacy and security → Security → Manage security keys) also requires one. Set it there, in Firefox's `about:webauthn`, or with `fido2-token -S <device>`.

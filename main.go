@@ -25,6 +25,7 @@ import (
 	"github.com/matejsmycka/linux-id/fidohid"
 	"github.com/matejsmycka/linux-id/fprintd"
 	"github.com/matejsmycka/linux-id/memory"
+	"github.com/matejsmycka/linux-id/notify"
 	"github.com/matejsmycka/linux-id/pinentry"
 	"github.com/matejsmycka/linux-id/pinuv"
 	"github.com/matejsmycka/linux-id/sitesignatures"
@@ -36,6 +37,9 @@ import (
 var backend = flag.String("backend", "tpm", "tpm|memory")
 var device = flag.String("device", "/dev/tpmrm0", "TPM device path")
 var credStorePath = flag.String("credstore", ctap2.DefaultCredStorePath(), "file that holds resident (discoverable) credentials")
+// Browsers show their own "touch the sensor" dialog, so the notification is
+// off by default; it helps clients that show nothing, such as ssh.
+var notifyPrompt = flag.Bool("notify", false, "with --auth fprintd, show a desktop notification naming the site while waiting for the fingerprint (browsers already show their own prompt)")
 var auth = flag.String("auth", "pinentry", "pinentry|fprintd — pinentry confirms presence (UP only); fprintd verifies identity via fingerprint (UP+UV)")
 
 // ctap2Enc is the CTAP2 Canonical CBOR encoder. Per CTAP §6, all CTAP2
@@ -74,9 +78,12 @@ type VerifyFailureReason int
 const (
 	ReasonUnspecified VerifyFailureReason = iota
 	ReasonNoMatch
+	// ReasonUserDeclined: the user turned the request down (the Cancel
+	// action of the prompt notification).
+	ReasonUserDeclined
 	// ReasonUnavailable: the verifier itself is unusable (no sensor,
-	// D-Bus or device error), as opposed to the user failing or not
-	// answering in time.
+	// D-Bus or device error), as opposed to the user failing, declining or
+	// not answering in time.
 	ReasonUnavailable
 )
 
@@ -104,6 +111,18 @@ type UserVerifier interface {
 	PerformsUV() bool
 }
 
+// VerifyAction is what the user approves by verifying.
+type VerifyAction int
+
+const (
+	ActionUnspecified VerifyAction = iota
+	ActionRegister                 // authenticatorMakeCredential
+	ActionSignIn                   // authenticatorGetAssertion
+	ActionSelect                   // authenticatorSelection
+	ActionManage                   // credential management
+	ActionReset                    // authenticatorReset
+)
+
 // VerifyRequest describes what the user is asked to approve.
 type VerifyRequest struct {
 	// RPID is the relying party the approval is for; empty when the request
@@ -112,6 +131,17 @@ type VerifyRequest struct {
 	// Prompt is the text shown to the user by verifiers with a dialog of
 	// their own (pinentry).
 	Prompt string
+
+	// Action, UserName and UserDisplayName describe the request for the
+	// prompt notification. The user is known when registering, and when
+	// signing in with exactly one resident credential for the RP.
+	Action          VerifyAction
+	UserName        string
+	UserDisplayName string
+
+	// OnRetry, if not nil, is called by verifiers that give the user another
+	// attempt, such as fprintd after a finger that did not match.
+	OnRetry func()
 
 	// Fresh requires a new gesture from the user: a cached verification
 	// must not answer it. Set when the answer tells the platform that the
@@ -140,8 +170,8 @@ func (v *pinentryVerifier) PerformsUV() bool { return false }
 
 type fprintdVerifier struct{ fp *fprintd.Fprintd }
 
-func (v *fprintdVerifier) VerifyUser(ctx context.Context, _ VerifyRequest) (<-chan VerifyResult, error) {
-	ch, err := v.fp.VerifyPresence(ctx)
+func (v *fprintdVerifier) VerifyUser(ctx context.Context, req VerifyRequest) (<-chan VerifyResult, error) {
+	ch, err := v.fp.VerifyPresence(ctx, req.OnRetry)
 	if err != nil {
 		return nil, err
 	}
@@ -317,6 +347,10 @@ func newServer() *server {
 	case "fprintd":
 		inner = &fprintdVerifier{fp: fprintd.New()}
 		s.presence = &pinentryVerifier{pe: pe}
+		if *notifyPrompt {
+			// fprintd has no window of its own: say what the finger is for.
+			inner = newNotifyingVerifier(inner, notify.NewDBus("linux-id", "auth-fingerprint-symbolic"))
+		}
 	case "pinentry":
 		inner = &pinentryVerifier{pe: pe}
 	default:
@@ -778,7 +812,13 @@ func (s *server) handleMakeCredential(ctx context.Context, token tokenResponder,
 	}
 
 	userAuth := userAuthRequest{
-		verify:         VerifyRequest{RPID: req.RP.ID, Prompt: "FIDO2 Register: " + req.RP.ID},
+		verify: VerifyRequest{
+			RPID:            req.RP.ID,
+			Prompt:          "FIDO2 Register: " + req.RP.ID,
+			Action:          ActionRegister,
+			UserName:        req.User.Name,
+			UserDisplayName: req.User.DisplayName,
+		},
 		permission:     protocol.PermissionMakeCredential,
 		clientDataHash: req.ClientDataHash,
 		pinUvAuthParam: req.PinUvAuthParam,
@@ -984,7 +1024,7 @@ func (s *server) handleGetAssertion(ctx context.Context, token tokenResponder, e
 	}
 
 	userAuth := userAuthRequest{
-		verify:         VerifyRequest{RPID: req.RPID, Prompt: "FIDO2 Authenticate: " + req.RPID},
+		verify:         VerifyRequest{RPID: req.RPID, Prompt: "FIDO2 Authenticate: " + req.RPID, Action: ActionSignIn},
 		permission:     protocol.PermissionGetAssertion,
 		clientDataHash: req.ClientDataHash,
 		pinUvAuthParam: req.PinUvAuthParam,
@@ -1050,6 +1090,10 @@ func (s *server) handleGetAssertion(ctx context.Context, token tokenResponder, e
 
 	// authenticatorData flags: UP only when the user was actually asked, UV
 	// only when the user's identity was actually verified.
+	if len(req.AllowList) == 0 && len(creds) == 1 {
+		// One resident credential: we know whose passkey this is.
+		userAuth.verify.UserName, userAuth.verify.UserDisplayName = creds[0].UserName, creds[0].DisplayName
+	}
 	authFlags, status := s.authorizeUser(ctx, evt, userAuth, tokenFlags)
 	if status != ctap2.StatusOK {
 		hmacSecret.clear()
@@ -1179,5 +1223,5 @@ func (s *server) signAssertion(cred ctap2.StoredCredential, rpIdHash [32]byte, f
 // every connected authenticator for user presence to let the user pick one.
 func (s *server) handleSelection(ctx context.Context, token tokenResponder, evt fidohid.AuthEvent) {
 	log.Print("got Ctap2Cmd Selection")
-	token.WriteCtap2Response(ctx, evt, s.awaitUser(ctx, evt, VerifyRequest{Prompt: "FIDO2: select linux-id"}), nil)
+	token.WriteCtap2Response(ctx, evt, s.awaitUser(ctx, evt, VerifyRequest{Prompt: "FIDO2: select linux-id", Action: ActionSelect}), nil)
 }
