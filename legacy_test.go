@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"crypto/ecdsa"
 	"errors"
 	"testing"
 	"time"
@@ -12,7 +13,7 @@ import (
 )
 
 // legacyServer is a test server on the memory backend, so legacy key handles
-// are real backend handles.
+// are real backend handles and their public keys can be derived.
 func legacyServer(t *testing.T) (*server, *memory.Mem) {
 	t.Helper()
 	v := &fakeVerifier{performsUV: true, nextResult: VerifyResult{OK: true}}
@@ -52,6 +53,39 @@ func TestLegacyKeyHandle_ValidUntilReset(t *testing.T) {
 	s2 := restarted(t, s)
 	if got := assertWith(t, s2, "legacy.example", legacy); got != ctap2.StatusNoCredentials {
 		t.Errorf("legacy credential after reset and restart: 0x%02x", got)
+	}
+}
+
+// A discoverable legacy credential from an old store: found, signs, and is
+// enumerated by credential management with its public key derived from the
+// key handle.
+func TestLegacyResidentCredential_ListedWithDerivedKey(t *testing.T) {
+	s, mem := legacyServer(t)
+	app := rpIDHash("legacy.example")
+	legacy, x, y, err := mem.RegisterKey(app[:])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.cs.Save(ctap2.StoredCredential{CredID: legacy, RPIDHash: app[:], RPID: "legacy.example", UserID: []byte("u"), UserName: "u"}); err != nil {
+		t.Fatal(err)
+	}
+	if got := assertWith(t, s, "legacy.example", nil); got != ctap2.StatusOK {
+		t.Fatalf("discoverable legacy credential: 0x%02x", got)
+	}
+	creds, _ := s.cs.List()
+	key, err := s.credentialPublicKey(creds[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	pub, err := key.PublicKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := (&ecdsa.PublicKey{Curve: pub.(*ecdsa.PublicKey).Curve, X: x, Y: y}); !pub.(*ecdsa.PublicKey).Equal(want) {
+		t.Error("derived public key is wrong")
+	}
+	if c, _ := s.cs.Find(legacy); len(c.PublicKey) == 0 {
+		t.Error("derived public key not recorded")
 	}
 }
 

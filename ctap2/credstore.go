@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"time"
 )
 
 // StoredCredential is a resident credential entry persisted to disk.
@@ -16,6 +17,15 @@ type StoredCredential struct {
 	UserID      []byte `json:"userId"`
 	UserName    string `json:"userName"`
 	DisplayName string `json:"displayName"`
+	// PublicKey is the credential public key as a COSE_Key. Credentials
+	// created before it was recorded lack it; it is then derived from the
+	// key handle.
+	PublicKey []byte `json:"publicKey,omitempty"`
+	// CredProtect is the credProtect level (1–3); 0 means absent, which is
+	// userVerificationOptional (1).
+	CredProtect int `json:"credProtect,omitempty"`
+	// Created is when the credential was made; zero when unknown.
+	Created time.Time `json:"created,omitzero"`
 }
 
 // CredStore persists resident credentials in a JSON file, by default
@@ -76,6 +86,11 @@ func (cs *CredStore) store(creds []StoredCredential) error {
 // Save adds c as the newest entry.
 // Save removes each entry that has the same CredID, or the same RP and user (CTAP 2.1 §6.1.2).
 func (cs *CredStore) Save(c StoredCredential) error {
+	unlock, err := cs.lock()
+	if err != nil {
+		return err
+	}
+	defer unlock()
 	creds, err := cs.load()
 	if err != nil {
 		return err
@@ -111,15 +126,4 @@ func (cs *CredStore) FindByRPID(rpIdHash []byte) ([]StoredCredential, error) {
 		}
 	}
 	return result, nil
-}
-
-// List returns every stored credential, oldest first.
-func (cs *CredStore) List() ([]StoredCredential, error) {
-	return cs.load()
-}
-
-// Wipe empties the store. It is used by authenticatorReset, which retires
-// every credential anyway.
-func (cs *CredStore) Wipe() error {
-	return cs.store(nil)
 }

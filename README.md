@@ -85,15 +85,22 @@ To use fingerprint authentication, run:
 
 `fprintd` must be installed and your fingerprint enrolled via `fprintd-enroll`.
 
-### Resident credentials
-
-When a site requests `rk=true` (resident key), linux-id stores the credential locally at `~/.config/linux-id/creds.json`.
-
 ### PIN
 
 The fingerprint is the everyday check; a CTAP PIN is the fallback when the finger is not recognised or the sensor is unavailable. Chrome's passkey management (Settings → Privacy and security → Security → Manage security keys) also requires one. Set it there, in Firefox's `about:webauthn`, or with `fido2-token -S <device>`.
 
 The PIN is a TPM object: a sealed object whose authorisation value is the PIN hash the browser sends. Checking a PIN means asking the TPM to unseal it, so the TPM's dictionary attack protection limits guesses, and nothing on disk lets anyone test a guess without the TPM. linux-id blocks the PIN after 8 wrong tries; the TPM's own lockout counter is shared with every other DA-protected TPM object on the machine.
+
+### Passkeys (resident credentials)
+
+Discoverable credentials are listed in `~/.config/linux-id/creds.json` (or the file given with `--credstore`): the credential ID, which wraps the TPM-protected private key, plus the site, user handle, name, display name and public key. Manage them from the browser, with `fido2-token -L -r <device>`, or locally:
+
+```bash
+linux-id creds list
+linux-id creds delete <id-prefix | rp-id>
+```
+
+A deleted credential also stops signing where a site still holds its ID.
 
 ### Reset
 

@@ -59,6 +59,9 @@ type tokenResponder interface {
 
 func main() {
 	flag.Parse()
+	if flag.Arg(0) == "creds" {
+		os.Exit(runCredsCLI(flag.Args()[1:]))
+	}
 	if flag.Arg(0) == "reset" {
 		os.Exit(runResetCLI(flag.Args()[1:]))
 	}
@@ -272,6 +275,9 @@ type server struct {
 	// nextAssertions is only touched from the request handlers, which the
 	// transport runs one at a time.
 	nextAssertions *pendingAssertions
+	// credMgmtIter is the authenticatorCredentialManagement enumeration
+	// in progress, if any.
+	credMgmtIter *credMgmtIteration
 
 	// gens is the backend's credential generation (generation.go); genN
 	// and genSecret are the generation this daemon last read.
@@ -682,6 +688,9 @@ func (s *server) handleCtap2(ctx context.Context, token tokenResponder, evt fido
 		// Any other command ends a GetAssertion's credential iteration.
 		s.nextAssertions = nil
 	}
+	if cmd != ctap2.CmdCredentialManagement && cmd != ctap2.CmdCredentialManagementPreview {
+		s.credMgmtIter = nil
+	}
 	switch cmd {
 	case ctap2.CmdGetInfo:
 		s.handleGetInfo(ctx, token, evt)
@@ -693,6 +702,8 @@ func (s *server) handleCtap2(ctx context.Context, token tokenResponder, evt fido
 		s.handleGetNextAssertion(ctx, token, evt)
 	case ctap2.CmdClientPIN:
 		s.handleClientPIN(ctx, token, evt, payload)
+	case ctap2.CmdCredentialManagement, ctap2.CmdCredentialManagementPreview:
+		s.handleCredentialManagement(ctx, token, evt, payload)
 	case ctap2.CmdReset:
 		s.handleReset(ctx, token, evt)
 	case ctap2.CmdSelection:
@@ -716,6 +727,9 @@ func (s *server) handleGetInfo(ctx context.Context, token tokenResponder, evt fi
 		"rk": true,
 		"up": true,
 		"uv": s.verifier.PerformsUV(),
+		// authenticatorCredentialManagement; it needs a pinUvAuthToken.
+		"credMgmt":              true,
+		"credentialMgmtPreview": true,
 		// Platforms get a pinUvAuthToken via the fingerprint or the PIN.
 		"pinUvAuthToken":   true,
 		"clientPin":        s.pin.isSet(),
@@ -729,6 +743,7 @@ func (s *server) handleGetInfo(ctx context.Context, token tokenResponder, evt fi
 		5:  1200, // maxMsgSize
 		6:  pinuv.Supported,
 		7:  maxCredentialCountInList,
+		8:  tpm.MaxKeyHandleLength + credIDHeaderLen, // maxCredentialIdLength; memory backend IDs are shorter
 		9:  []string{"usb"},
 		10: []map[string]interface{}{{"type": "public-key", "alg": -7}},
 		12: false,        // forcePINChange
@@ -890,6 +905,8 @@ func (s *server) handleMakeCredential(ctx context.Context, token tokenResponder,
 			UserID:      req.User.ID,
 			UserName:    req.User.Name,
 			DisplayName: req.User.DisplayName,
+			PublicKey:   coseKeyBytes,
+			Created:     time.Now().UTC().Truncate(time.Second),
 		})
 		if err != nil {
 			log.Printf("MakeCredential credstore save err: %s", err)

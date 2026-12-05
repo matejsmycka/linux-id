@@ -24,3 +24,4 @@ Scripts open the device only through `fidodev.device()`.
 | `test_clientpin.py approve` | setPIN, changePIN, PIN tokens, retries and blocking, PUAT_REQUIRED |
 | `test_clientpin.py deny` | with `LINUXID_FLAGS="--auth e2e-deny"`: fingerprint no-match falls back to the PIN |
 | `test_clientpin.py unavailable` | with `LINUXID_FLAGS="--auth e2e-unavailable"`: unusable sensor falls back to the PIN |
+| `test_credmgmt.py` | credential management (enumerate, update, delete, revocation) and the `linux-id creds` CLI; set `BIN=<binary>` |

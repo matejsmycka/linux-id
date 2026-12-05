@@ -3,6 +3,7 @@ package main
 import (
 	"crypto/sha256"
 	"errors"
+	"log"
 	"math/big"
 )
 
@@ -113,9 +114,18 @@ func (s *server) newCredential(rpIdHash []byte, opts credOptions) ([]byte, *big.
 
 // signWithCredential signs digest with the key of credential credID for
 // rpIdHash. It fails for a credential ID that is not this authenticator's,
-// is for another relying party, was tampered with, or predates the last
-// reset.
+// is for another relying party, was tampered with, was deleted, or predates
+// the last reset.
 func (s *server) signWithCredential(credID, rpIdHash, digest []byte) ([]byte, error) {
+	if s.cs != nil {
+		revoked, err := s.cs.Revoked(credID)
+		if err != nil {
+			log.Printf("revoked credentials list unreadable, refusing to sign: %s", err)
+		}
+		if revoked {
+			return nil, errors.New("credential was deleted")
+		}
+	}
 	keyHandle, appParam, err := s.credKey(credID, rpIdHash)
 	if err != nil {
 		return nil, err

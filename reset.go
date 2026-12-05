@@ -91,6 +91,7 @@ func (s *server) resetVolatile() {
 	s.uv.reset()
 	s.pin.resetPowerCycle()
 	s.nextAssertions = nil
+	s.credMgmtIter = nil
 }
 
 // syncGeneration notices a reset made outside this daemon (`linux-id reset`)

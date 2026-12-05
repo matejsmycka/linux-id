@@ -4,13 +4,17 @@ import "github.com/telesma-app/ctap/protocol"
 
 // CTAP2 command codes (first byte of CmdCbor payload).
 const (
-	CmdMakeCredential   = 0x01
-	CmdGetAssertion     = 0x02
-	CmdGetInfo          = 0x04
-	CmdClientPIN        = 0x06
-	CmdReset            = 0x07
-	CmdGetNextAssertion = 0x08
-	CmdSelection        = 0x0B
+	CmdMakeCredential = 0x01
+	CmdGetAssertion   = 0x02
+	CmdGetInfo        = 0x04
+	CmdClientPIN      = 0x06
+	// CmdCredentialManagement is authenticatorCredentialManagement;
+	// CmdCredentialManagementPreview is its CTAP 2.1-PRE alias.
+	CmdCredentialManagement        = 0x0A
+	CmdCredentialManagementPreview = 0x41
+	CmdReset                       = 0x07
+	CmdGetNextAssertion            = 0x08
+	CmdSelection                   = 0x0B
 )
 
 // CTAP2 status codes (first byte of CmdCbor response).

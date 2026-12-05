@@ -14,7 +14,8 @@ import (
 // supportedPermissions are the pinUvAuthToken permissions this authenticator
 // grants. Others are answered with CTAP2_ERR_UNAUTHORIZED_PERMISSION.
 var supportedPermissions = protocol.PermissionMakeCredential |
-	protocol.PermissionGetAssertion
+	protocol.PermissionGetAssertion |
+	protocol.PermissionCredentialManagement
 
 // handleClientPIN implements authenticatorClientPIN (CTAP 2.1 §6.5.5).
 func (s *server) handleClientPIN(ctx context.Context, token tokenResponder, evt fidohid.AuthEvent, payload []byte) {
