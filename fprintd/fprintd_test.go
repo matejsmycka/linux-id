@@ -113,7 +113,7 @@ func TestWaitForVerifyResult(t *testing.T) {
 	feed := func(bodies ...[]interface{}) <-chan *dbus.Signal {
 		ch := make(chan *dbus.Signal, len(bodies))
 		for _, b := range bodies {
-			ch <- &dbus.Signal{Body: b}
+			ch <- signalFrom(testOrigin, b)
 		}
 		return ch
 	}
@@ -121,7 +121,7 @@ func TestWaitForVerifyResult(t *testing.T) {
 	t.Run("success on first signal", func(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 		defer cancel()
-		err := waitForVerifyResult(ctx, feed([]interface{}{"verify-match", true}))
+		err := waitForVerifyResult(ctx, testOrigin, feed([]interface{}{"verify-match", true}))
 		if err != nil {
 			t.Errorf("err = %v, want nil", err)
 		}
@@ -130,7 +130,7 @@ func TestWaitForVerifyResult(t *testing.T) {
 	t.Run("no-match returns ErrNoMatch", func(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 		defer cancel()
-		err := waitForVerifyResult(ctx, feed([]interface{}{"verify-no-match", true}))
+		err := waitForVerifyResult(ctx, testOrigin, feed([]interface{}{"verify-no-match", true}))
 		if !errors.Is(err, ErrNoMatch) {
 			t.Errorf("err = %v, want ErrNoMatch", err)
 		}
@@ -139,7 +139,7 @@ func TestWaitForVerifyResult(t *testing.T) {
 	t.Run("non-terminal scan then success", func(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 		defer cancel()
-		err := waitForVerifyResult(ctx, feed(
+		err := waitForVerifyResult(ctx, testOrigin, feed(
 			[]interface{}{"verify-retry-scan", false},
 			[]interface{}{"verify-swipe-too-short", false},
 			[]interface{}{"verify-match", true},
@@ -152,7 +152,7 @@ func TestWaitForVerifyResult(t *testing.T) {
 	t.Run("non-terminal scans then no-match", func(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 		defer cancel()
-		err := waitForVerifyResult(ctx, feed(
+		err := waitForVerifyResult(ctx, testOrigin, feed(
 			[]interface{}{"verify-finger-not-centered", false},
 			[]interface{}{"verify-no-match", true},
 		))
@@ -164,7 +164,7 @@ func TestWaitForVerifyResult(t *testing.T) {
 	t.Run("disconnected returns wrapped error", func(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 		defer cancel()
-		err := waitForVerifyResult(ctx, feed([]interface{}{"verify-disconnected", true}))
+		err := waitForVerifyResult(ctx, testOrigin, feed([]interface{}{"verify-disconnected", true}))
 		if err == nil {
 			t.Errorf("err = nil, want disconnect error")
 		}
@@ -177,7 +177,7 @@ func TestWaitForVerifyResult(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
 		defer cancel()
 		empty := make(chan *dbus.Signal)
-		err := waitForVerifyResult(ctx, empty)
+		err := waitForVerifyResult(ctx, testOrigin, empty)
 		if err == nil {
 			t.Errorf("err = nil, want timeout error")
 		}
@@ -205,5 +205,21 @@ func TestProcessVerifyStatus_NoPanicOnAnyBody(t *testing.T) {
 			}()
 			processVerifyStatus(b)
 		}()
+	}
+}
+
+// A scan stopped by its context says whether the host cancelled it or it
+// timed out, so callers can answer the request accordingly.
+func TestVerifyAbandoned(t *testing.T) {
+	cancelled, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := verifyAbandoned(cancelled); !errors.Is(err, context.Canceled) {
+		t.Errorf("cancelled: %v", err)
+	}
+	expired, cancel2 := context.WithTimeout(context.Background(), 0)
+	defer cancel2()
+	<-expired.Done()
+	if err := verifyAbandoned(expired); !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("timed out: %v", err)
 	}
 }

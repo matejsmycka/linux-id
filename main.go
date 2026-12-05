@@ -82,17 +82,29 @@ func statusForFailure(r VerifyResult) byte {
 // UserVerifier abstracts over user confirmation methods for CTAP2.
 // pinentry provides User Presence (UP); fprintd provides User Verification (UV).
 type UserVerifier interface {
-	// VerifyUser starts verification and returns a result channel.
-	VerifyUser(prompt string) (<-chan VerifyResult, error)
+	// VerifyUser starts verification and returns a result channel. Cancelling
+	// ctx abandons the verification where the method supports it.
+	VerifyUser(ctx context.Context, req VerifyRequest) (<-chan VerifyResult, error)
 	// PerformsUV returns true only when the verifier actually identifies the user
 	// (e.g. fingerprint). Used to set the UV flag in authenticatorData honestly.
 	PerformsUV() bool
 }
 
+// VerifyRequest describes what the user is asked to approve.
+type VerifyRequest struct {
+	// RPID is the relying party the approval is for; empty when the request
+	// is not for a relying party.
+	RPID string
+	// Prompt is the text shown to the user by verifiers with a dialog of
+	// their own (pinentry).
+	Prompt string
+}
+
 type pinentryVerifier struct{ pe *pinentry.Pinentry }
 
-func (v *pinentryVerifier) VerifyUser(prompt string) (<-chan VerifyResult, error) {
-	ch, err := v.pe.ConfirmGeneric(prompt)
+// VerifyUser ignores ctx: an open pinentry dialog cannot be withdrawn.
+func (v *pinentryVerifier) VerifyUser(_ context.Context, req VerifyRequest) (<-chan VerifyResult, error) {
+	ch, err := v.pe.ConfirmGeneric(req.Prompt)
 	if err != nil {
 		return nil, err
 	}
@@ -105,8 +117,8 @@ func (v *pinentryVerifier) PerformsUV() bool { return false }
 
 type fprintdVerifier struct{ fp *fprintd.Fprintd }
 
-func (v *fprintdVerifier) VerifyUser(prompt string) (<-chan VerifyResult, error) {
-	ch, err := v.fp.VerifyPresence()
+func (v *fprintdVerifier) VerifyUser(ctx context.Context, _ VerifyRequest) (<-chan VerifyResult, error) {
+	ch, err := v.fp.VerifyPresence(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -126,30 +138,51 @@ func (v *fprintdVerifier) PerformsUV() bool { return true }
 
 const uvCacheTTL = 5 * time.Second
 
+// cachingVerifier uses an approval again only for the same prompt.
+// The prompt contains the operation and the RP ID, thus an approval stays with one RP.
+// cachingVerifier reuses a successful verification for the same request
+// (relying party and prompt) within ttl, so a browser that repeats a request
+// does not ask for the finger each time. It never carries a verification over
+// to a different relying party or action, nor serves requests without a
+// relying party.
 type cachingVerifier struct {
-	inner  UserVerifier
-	ttl    time.Duration
-	now    func() time.Time
-	mu     sync.Mutex
-	lastOK time.Time
+	inner    UserVerifier
+	ttl      time.Duration
+	now      func() time.Time
+	mu       sync.Mutex
+	lastOK   time.Time
+	lastSeen VerifyRequest
+}
+
+func (v *cachingVerifier) hasFreshApproval(req VerifyRequest) bool {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	if v.lastOK.IsZero() || req.RPID == "" || req.RPID != v.lastSeen.RPID || req.Prompt != v.lastSeen.Prompt {
+		return false
+	}
+	return v.now().Sub(v.lastOK) < v.ttl
+}
+
+func (v *cachingVerifier) recordApproval(req VerifyRequest) {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	v.lastOK = v.now()
+	v.lastSeen = req
 }
 
 func newCachingVerifier(inner UserVerifier) *cachingVerifier {
 	return &cachingVerifier{inner: inner, ttl: uvCacheTTL, now: time.Now}
 }
 
-func (v *cachingVerifier) VerifyUser(prompt string) (<-chan VerifyResult, error) {
-	v.mu.Lock()
-	if !v.lastOK.IsZero() && v.now().Sub(v.lastOK) < v.ttl {
-		v.mu.Unlock()
+func (v *cachingVerifier) VerifyUser(ctx context.Context, req VerifyRequest) (<-chan VerifyResult, error) {
+	if v.hasFreshApproval(req) {
 		log.Print("verifier: UV cache hit, skipping prompt")
 		ch := make(chan VerifyResult, 1)
 		ch <- VerifyResult{OK: true}
 		return ch, nil
 	}
-	v.mu.Unlock()
 
-	innerCh, err := v.inner.VerifyUser(prompt)
+	innerCh, err := v.inner.VerifyUser(ctx, req)
 	if err != nil {
 		return nil, err
 	}
@@ -157,9 +190,7 @@ func (v *cachingVerifier) VerifyUser(prompt string) (<-chan VerifyResult, error)
 	go func() {
 		r := <-innerCh
 		if r.OK {
-			v.mu.Lock()
-			v.lastOK = v.now()
-			v.mu.Unlock()
+			v.recordApproval(req)
 		}
 		out <- r
 	}()
@@ -226,8 +257,10 @@ func newServer() *server {
 	switch *auth {
 	case "fprintd":
 		inner = &fprintdVerifier{fp: fprintd.New()}
-	default:
+	case "pinentry":
 		inner = &pinentryVerifier{pe: pe}
+	default:
+		log.Fatalf("unknown --auth %q (want pinentry or fprintd)", *auth)
 	}
 	s.verifier = newCachingVerifier(inner)
 
@@ -268,35 +301,42 @@ func (s *server) run() {
 	go token.Run(ctx)
 
 	for evt := range token.Events() {
-		// Route CTAP2 (CmdCbor) events before accessing evt.Req.
-		if evt.RawCbor != nil {
-			s.handleCtap2(ctx, token, evt)
-			continue
-		}
+		s.handleEvent(evt.Context(), token, evt)
+		token.Complete(evt)
+	}
+}
 
-		if evt.Error != nil {
-			log.Printf("got token error: %s", evt.Error)
-			continue
-		}
+// handleEvent answers one request from the transport. ctx is cancelled if the
+// host cancels the request.
+func (s *server) handleEvent(ctx context.Context, token tokenResponder, evt fidohid.AuthEvent) {
+	// Route CTAP2 (CmdCbor) events before accessing evt.Req.
+	if evt.RawCbor != nil {
+		s.handleCtap2(ctx, token, evt)
+		return
+	}
 
-		req := evt.Req
+	if evt.Error != nil {
+		log.Printf("got token error: %s", evt.Error)
+		return
+	}
 
-		if req.Command == fidoauth.CmdAuthenticate {
-			log.Printf("got AuthenticateCmd site=%s", sitesignatures.FromAppParam(req.Authenticate.ApplicationParam))
-			s.handleAuthenticate(ctx, token, evt)
-		} else if req.Command == fidoauth.CmdRegister {
-			log.Printf("got RegisterCmd site=%s", sitesignatures.FromAppParam(req.Register.ApplicationParam))
-			s.handleRegister(ctx, token, evt)
-		} else if req.Command == fidoauth.CmdVersion {
-			log.Print("got VersionCmd")
-			s.handleVersion(ctx, token, evt)
-		} else {
-			log.Printf("unsupported request type: 0x%02x\n", req.Command)
-			// send a not supported error for any commands that we don't understand.
-			// Browsers depend on this to detect what features the token supports
-			// (i.e. the u2f backwards compatibility)
-			token.WriteResponse(ctx, evt, nil, statuscode.ClaNotSupported)
-		}
+	req := evt.Req
+
+	if req.Command == fidoauth.CmdAuthenticate {
+		log.Printf("got AuthenticateCmd site=%s", sitesignatures.FromAppParam(req.Authenticate.ApplicationParam))
+		s.handleAuthenticate(ctx, token, evt)
+	} else if req.Command == fidoauth.CmdRegister {
+		log.Printf("got RegisterCmd site=%s", sitesignatures.FromAppParam(req.Register.ApplicationParam))
+		s.handleRegister(ctx, token, evt)
+	} else if req.Command == fidoauth.CmdVersion {
+		log.Print("got VersionCmd")
+		s.handleVersion(ctx, token, evt)
+	} else {
+		log.Printf("unsupported request type: 0x%02x\n", req.Command)
+		// send a not supported error for any commands that we don't understand.
+		// Browsers depend on this to detect what features the token supports
+		// (i.e. the u2f backwards compatibility)
+		token.WriteResponse(ctx, evt, nil, statuscode.ClaNotSupported)
 	}
 }
 
@@ -514,6 +554,54 @@ func (s *server) registerSite(ctx context.Context, token tokenResponder, evt fid
 	}
 }
 
+// userActionTimeout bounds how long a CTAP2 request waits for the user.
+const userActionTimeout = 35 * time.Second
+
+// awaitUser asks the verifier to confirm the user and waits for the answer,
+// reporting UPNEEDED in keepalives meanwhile. The verifier gets a context
+// that ends with the request, so a host cancel stops a fingerprint scan. It
+// returns StatusOK on success, or the CTAP2 status to answer the request with.
+func (s *server) awaitUser(ctx context.Context, evt fidohid.AuthEvent, req VerifyRequest) byte {
+	ctx, cancel := context.WithTimeout(ctx, userActionTimeout)
+	defer cancel()
+
+	resultCh, err := s.verifier.VerifyUser(ctx, req)
+	if err != nil {
+		log.Printf("verifier err: %s", err)
+		return ctap2.StatusOperationDenied
+	}
+	evt.SetKeepalive(fidohid.KeepaliveUPNeeded)
+	defer evt.SetKeepalive(fidohid.KeepaliveProcessing)
+
+	select {
+	case result := <-resultCh:
+		if result.OK {
+			return ctap2.StatusOK
+		}
+		if result.Error != nil {
+			log.Printf("verifier result err: %s", result.Error)
+		}
+		if ctx.Err() != nil {
+			// The verifier gave up because the request was cancelled or
+			// timed out; report that rather than its error.
+			return statusForDone(ctx)
+		}
+		return statusForFailure(result)
+	case <-ctx.Done():
+		return statusForDone(ctx)
+	}
+}
+
+// statusForDone is the status for a request whose wait for the user ended:
+// the host cancelled it (CTAPHID_CANCEL) or it timed out.
+func statusForDone(ctx context.Context) byte {
+	if errors.Is(ctx.Err(), context.Canceled) {
+		log.Print("request cancelled by host")
+		return ctap2.StatusKeepaliveCancel
+	}
+	return ctap2.StatusUserActionTimeout
+}
+
 // handleCtap2 dispatches incoming CTAP2 (CmdCbor) events.
 func (s *server) handleCtap2(ctx context.Context, token tokenResponder, evt fidohid.AuthEvent) {
 	if len(evt.RawCbor) == 0 {
@@ -525,72 +613,13 @@ func (s *server) handleCtap2(ctx context.Context, token tokenResponder, evt fido
 	case ctap2.CmdGetInfo:
 		s.handleGetInfo(ctx, token, evt)
 	case ctap2.CmdMakeCredential:
-		kt, halt := withKeepalive(token, evt)
-		defer halt()
-		s.handleMakeCredential(ctx, kt, evt, payload)
+		s.handleMakeCredential(ctx, token, evt, payload)
 	case ctap2.CmdGetAssertion:
-		kt, halt := withKeepalive(token, evt)
-		defer halt()
-		s.handleGetAssertion(ctx, kt, evt, payload)
+		s.handleGetAssertion(ctx, token, evt, payload)
 	default:
 		log.Printf("unsupported CTAP2 cmd 0x%02x", cmd)
 		token.WriteCtap2Response(ctx, evt, ctap2.StatusNotAllowed, nil)
 	}
-}
-
-const keepaliveInterval = 100 * time.Millisecond
-
-// keepaliveWriter is implemented by *fidohid.SoftToken.
-type keepaliveWriter interface {
-	WriteKeepalive(evt fidohid.AuthEvent, status byte) error
-}
-
-// keepaliveResponder sends CTAPHID_KEEPALIVE frames until the first reply is
-// written. Without them, clients time out while the user scans a finger or
-// the TPM signs (CTAP 2.1 §11.2.9.1.4).
-type keepaliveResponder struct {
-	tokenResponder
-	stop chan struct{}
-	done chan struct{}
-	once sync.Once
-}
-
-// withKeepalive returns a responder that sends keepalives until the reply,
-// plus a halt func the caller must run once the handler returns.
-func withKeepalive(token tokenResponder, evt fidohid.AuthEvent) (tokenResponder, func()) {
-	kw, ok := token.(keepaliveWriter)
-	if !ok {
-		return token, func() {}
-	}
-	k := &keepaliveResponder{tokenResponder: token, stop: make(chan struct{}), done: make(chan struct{})}
-	go func() {
-		defer close(k.done)
-		t := time.NewTicker(keepaliveInterval)
-		defer t.Stop()
-		for {
-			select {
-			case <-k.stop:
-				return
-			case <-t.C:
-				if err := kw.WriteKeepalive(evt, fidohid.KeepaliveProcessing); err != nil {
-					log.Printf("keepalive write err: %s", err)
-				}
-			}
-		}
-	}()
-	return k, k.halt
-}
-
-// halt stops the keepalive loop and waits for it, so no keepalive frame can
-// interleave with or follow the reply.
-func (k *keepaliveResponder) halt() {
-	k.once.Do(func() { close(k.stop) })
-	<-k.done
-}
-
-func (k *keepaliveResponder) WriteCtap2Response(ctx context.Context, evt fidohid.AuthEvent, status byte, data []byte) error {
-	k.halt()
-	return k.tokenResponder.WriteCtap2Response(ctx, evt, status, data)
 }
 
 // handleGetInfo returns CTAP2 authenticator capabilities.
@@ -662,25 +691,8 @@ func (s *server) handleMakeCredential(ctx context.Context, token tokenResponder,
 	// Per spec §6.1: user presence MUST be obtained before checking excludeList.
 	// Checking after UP prevents timing attacks that reveal credential existence
 	// without user consent.
-	resultCh, err := s.verifier.VerifyUser("FIDO2 Register: " + req.RP.ID)
-	if err != nil {
-		log.Printf("MakeCredential verifier err: %s", err)
-		token.WriteCtap2Response(ctx, evt, ctap2.StatusOperationDenied, nil)
-		return
-	}
-	childCtx, cancel := context.WithTimeout(ctx, 35*time.Second)
-	defer cancel()
-	select {
-	case result := <-resultCh:
-		if !result.OK {
-			if result.Error != nil {
-				log.Printf("MakeCredential verifier result err: %s", result.Error)
-			}
-			token.WriteCtap2Response(ctx, evt, statusForFailure(result), nil)
-			return
-		}
-	case <-childCtx.Done():
-		token.WriteCtap2Response(ctx, evt, ctap2.StatusUserActionTimeout, nil)
+	if status := s.awaitUser(ctx, evt, VerifyRequest{RPID: req.RP.ID, Prompt: "FIDO2 Register: " + req.RP.ID}); status != ctap2.StatusOK {
+		token.WriteCtap2Response(ctx, evt, status, nil)
 		return
 	}
 
@@ -766,6 +778,8 @@ func (s *server) handleMakeCredential(ctx context.Context, token tokenResponder,
 		})
 		if err != nil {
 			log.Printf("MakeCredential credstore save err: %s", err)
+			token.WriteCtap2Response(ctx, evt, ctap2.StatusOther, nil)
+			return
 		}
 	}
 
@@ -828,29 +842,12 @@ func (s *server) handleGetAssertion(ctx context.Context, token tokenResponder, e
 			token.WriteCtap2Response(ctx, evt, ctap2.StatusNoCredentials, nil)
 			return
 		}
-		storedCred = &creds[0]
+		storedCred = &creds[len(creds)-1]
 		keyHandle = storedCred.CredID
 	}
 
-	resultCh, err := s.verifier.VerifyUser("FIDO2 Authenticate: " + req.RPID)
-	if err != nil {
-		log.Printf("GetAssertion verifier err: %s", err)
-		token.WriteCtap2Response(ctx, evt, ctap2.StatusOperationDenied, nil)
-		return
-	}
-	childCtx, cancel := context.WithTimeout(ctx, 35*time.Second)
-	defer cancel()
-	select {
-	case result := <-resultCh:
-		if !result.OK {
-			if result.Error != nil {
-				log.Printf("GetAssertion verifier result err: %s", result.Error)
-			}
-			token.WriteCtap2Response(ctx, evt, statusForFailure(result), nil)
-			return
-		}
-	case <-childCtx.Done():
-		token.WriteCtap2Response(ctx, evt, ctap2.StatusUserActionTimeout, nil)
+	if status := s.awaitUser(ctx, evt, VerifyRequest{RPID: req.RPID, Prompt: "FIDO2 Authenticate: " + req.RPID}); status != ctap2.StatusOK {
+		token.WriteCtap2Response(ctx, evt, status, nil)
 		return
 	}
 
