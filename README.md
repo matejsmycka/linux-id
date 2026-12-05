@@ -102,6 +102,10 @@ linux-id creds delete <id-prefix | rp-id>
 
 A deleted credential also stops signing where a site still holds its ID.
 
+### Extensions
+
+linux-id supports `credProtect`, and `hmac-secret` and `hmac-secret-mc`, which browsers expose as the WebAuthn PRF extension used by password managers and end-to-end encrypted apps. Each credential's PRF secret is an HMAC computed inside the TPM under a key that never leaves it, so it cannot be reproduced on another machine.
+
 ### Reset
 
 `linux-id reset`, or the browser's "reset security key" (within 10 seconds of linux-id starting: restart the service when the browser asks you to re-insert the key, then touch the sensor), retires every credential linux-id ever created, empties the passkey list and removes the PIN.

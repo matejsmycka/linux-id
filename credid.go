@@ -97,6 +97,12 @@ func parseCredID(credID []byte) (parsedCredID, error) {
 	}, nil
 }
 
+// credOptionsOf returns the options credID carries; none for a legacy ID.
+func credOptionsOf(credID []byte) credOptions {
+	p, _ := parseCredID(credID)
+	return p.opts
+}
+
 // newCredential registers a key for rpIdHash in the current generation and
 // returns its credential ID, which carries opts.
 func (s *server) newCredential(rpIdHash []byte, opts credOptions) ([]byte, *big.Int, *big.Int, error) {

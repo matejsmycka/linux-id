@@ -266,6 +266,7 @@ type server struct {
 	pe       pinentryClient // CTAP1/U2F — browser-retry dedup via challenge params
 	verifier UserVerifier   // CTAP2 — configured via --auth flag
 	signer   Signer
+	secrets  SecretDeriver // nil: hmac-secret unsupported
 	cs       *ctap2.CredStore
 	pinuv    *pinuv.State
 	pin      *pinStore      // CTAP PIN, the fallback to the fingerprint
@@ -335,14 +336,14 @@ func newServer() *server {
 		if err != nil {
 			panic(err)
 		}
-		s.signer, s.gens = signer, signer
+		s.signer, s.secrets, s.gens = signer, signer, signer
 		s.pin = pinStoreNextTo(*credStorePath, signer)
 	} else if *backend == "memory" {
 		signer, err := memory.New()
 		if err != nil {
 			panic(err)
 		}
-		s.signer, s.gens = signer, signer
+		s.signer, s.secrets, s.gens = signer, signer, signer
 		s.pin = pinStoreNextTo(*credStorePath, signer)
 	}
 	s.startedAt, s.clock = time.Now(), time.Now
@@ -738,6 +739,7 @@ func (s *server) handleGetInfo(ctx context.Context, token tokenResponder, evt fi
 
 	response := map[int]interface{}{
 		1:  []string{"FIDO_2_0", "U2F_V2"},
+		2:  s.supportedExtensions(),
 		3:  make([]byte, 16), // AAGUID: 16 zero bytes (uncertified)
 		4:  options,
 		5:  1200, // maxMsgSize
@@ -819,6 +821,13 @@ func (s *server) handleMakeCredential(ctx context.Context, token tokenResponder,
 		return
 	}
 
+	exts, status := s.parseMakeCredExtensions(req.Extensions)
+	if status != ctap2.StatusOK {
+		token.WriteCtap2Response(ctx, evt, status, nil)
+		return
+	}
+	defer exts.hmacSecretMC.clear()
+
 	rpIdHash := sha256.Sum256([]byte(req.RP.ID))
 
 	// Per spec §6.1: user presence MUST be obtained before checking excludeList.
@@ -841,7 +850,7 @@ func (s *server) handleMakeCredential(ctx context.Context, token tokenResponder,
 		}
 	}
 
-	keyHandle, x, y, err := s.newCredential(rpIdHash[:], credOptions{})
+	keyHandle, x, y, err := s.newCredential(rpIdHash[:], exts.opts)
 	if err != nil {
 		log.Printf("MakeCredential RegisterKey err: %s", err)
 		token.WriteCtap2Response(ctx, evt, ctap2.StatusOperationDenied, nil)
@@ -870,6 +879,15 @@ func (s *server) handleMakeCredential(ctx context.Context, token tokenResponder,
 	// authenticatorData: rpIdHash(32) | flags(1) | signCount(4) | AAGUID(16) | credIdLen(2) | credId | coseKey
 	// UV flag is set only when the user's identity was actually verified.
 	authFlags := userFlags | ctap2.AuthFlagAT
+	extBytes, err := s.makeCredExtensionOutputs(exts, keyHandle, rpIdHash[:], userFlags&ctap2.AuthFlagUV != 0)
+	if err != nil {
+		log.Printf("MakeCredential extensions err: %s", err)
+		token.WriteCtap2Response(ctx, evt, ctap2.StatusOther, nil)
+		return
+	}
+	if extBytes != nil {
+		authFlags |= ctap2.AuthFlagED
+	}
 
 	var authDataBuf bytes.Buffer
 	authDataBuf.Write(rpIdHash[:])
@@ -879,6 +897,7 @@ func (s *server) handleMakeCredential(ctx context.Context, token tokenResponder,
 	binary.Write(&authDataBuf, binary.BigEndian, uint16(len(keyHandle)))
 	authDataBuf.Write(keyHandle)
 	authDataBuf.Write(coseKeyBytes)
+	authDataBuf.Write(extBytes)
 	authDataBytes := authDataBuf.Bytes()
 
 	// Use "none" attestation: we have no hardware cert chain to present,
@@ -905,6 +924,7 @@ func (s *server) handleMakeCredential(ctx context.Context, token tokenResponder,
 			UserID:      req.User.ID,
 			UserName:    req.User.Name,
 			DisplayName: req.User.DisplayName,
+			CredProtect: exts.opts.credProtect,
 			PublicKey:   coseKeyBytes,
 			Created:     time.Now().UTC().Truncate(time.Second),
 		})
@@ -931,6 +951,7 @@ type pendingAssertions struct {
 	clientDataHash []byte
 	flags          byte
 	expires        time.Time
+	hmacSecret     *hmacSecretRequest
 }
 
 // handleGetAssertion implements CTAP2 authenticatorGetAssertion (passkey authentication).
@@ -977,6 +998,10 @@ func (s *server) handleGetAssertion(ctx context.Context, token tokenResponder, e
 		return
 	}
 
+	// credProtect: credentials that need UV are skipped unless the request
+	// will get it, so silent probes never reveal them.
+	expectUV := s.expectUV(userAuth, tokenFlags)
+
 	rpIdHash := sha256.Sum256([]byte(req.RPID))
 
 	// Resolve credentials: allowList takes priority over resident credentials.
@@ -984,8 +1009,9 @@ func (s *server) handleGetAssertion(ctx context.Context, token tokenResponder, e
 	if len(req.AllowList) > 0 {
 		// Validate the key handle before prompting the user.
 		for _, cred := range req.AllowList {
-			if s.credentialExists(cred.ID, rpIdHash[:]) {
-				creds = []ctap2.StoredCredential{{CredID: cred.ID}}
+			c := ctap2.StoredCredential{CredID: cred.ID}
+			if credentialUsable(c, true, expectUV) && s.credentialExists(cred.ID, rpIdHash[:]) {
+				creds = []ctap2.StoredCredential{c}
 				break
 			}
 		}
@@ -1001,22 +1027,39 @@ func (s *server) handleGetAssertion(ctx context.Context, token tokenResponder, e
 			token.WriteCtap2Response(ctx, evt, ctap2.StatusOperationDenied, nil)
 			return
 		}
-		if len(stored) == 0 {
+		// The store keeps the newest last; CTAP 2.1 §6.2.2 step 7 wants
+		// the most recently created credential first.
+		slices.Reverse(stored)
+		creds = usableCredentials(stored, false, expectUV)
+		if len(creds) == 0 {
 			log.Printf("GetAssertion: no credentials for rp=%s", req.RPID)
 			token.WriteCtap2Response(ctx, evt, ctap2.StatusNoCredentials, nil)
 			return
 		}
-		// The store keeps the newest last; CTAP 2.1 §6.2.2 step 7 wants
-		// the most recently created credential first.
-		slices.Reverse(stored)
-		creds = stored
+	}
+
+	var hmacSecretIn *protocol.HMACSecret
+	if req.Extensions != nil {
+		hmacSecretIn = req.Extensions.HmacSecret
+	}
+	hmacSecret, status := s.parseHmacSecret(hmacSecretIn)
+	if status != ctap2.StatusOK {
+		token.WriteCtap2Response(ctx, evt, status, nil)
+		return
 	}
 
 	// authenticatorData flags: UP only when the user was actually asked, UV
 	// only when the user's identity was actually verified.
 	authFlags, status := s.authorizeUser(ctx, evt, userAuth, tokenFlags)
 	if status != ctap2.StatusOK {
+		hmacSecret.clear()
 		token.WriteCtap2Response(ctx, evt, status, nil)
+		return
+	}
+	if creds = usableCredentials(creds, len(req.AllowList) > 0, authFlags&ctap2.AuthFlagUV != 0); len(creds) == 0 {
+		// Only if the verifier did not verify after all.
+		hmacSecret.clear()
+		token.WriteCtap2Response(ctx, evt, ctap2.StatusNoCredentials, nil)
 		return
 	}
 
@@ -1029,10 +1072,13 @@ func (s *server) handleGetAssertion(ctx context.Context, token tokenResponder, e
 			clientDataHash: req.ClientDataHash,
 			flags:          authFlags,
 			expires:        time.Now().Add(getNextAssertionTimeout),
+			hmacSecret:     hmacSecret,
 		}
+	} else {
+		defer hmacSecret.clear()
 	}
 
-	encoded, err := s.signAssertion(creds[0], rpIdHash, authFlags, req.ClientDataHash, numberOfCredentials)
+	encoded, err := s.signAssertion(creds[0], rpIdHash, authFlags, req.ClientDataHash, numberOfCredentials, hmacSecret)
 	if err != nil {
 		log.Printf("GetAssertion err: %s", err)
 		token.WriteCtap2Response(ctx, evt, ctap2.StatusOperationDenied, nil)
@@ -1051,6 +1097,9 @@ func (s *server) handleGetNextAssertion(ctx context.Context, token tokenResponde
 
 	next := s.nextAssertions
 	if next == nil || len(next.creds) == 0 || time.Now().After(next.expires) {
+		if next != nil {
+			next.hmacSecret.clear()
+		}
 		s.nextAssertions = nil
 		token.WriteCtap2Response(ctx, evt, ctap2.StatusNotAllowed, nil)
 		return
@@ -1059,9 +1108,10 @@ func (s *server) handleGetNextAssertion(ctx context.Context, token tokenResponde
 	next.creds = next.creds[1:]
 	if len(next.creds) == 0 {
 		s.nextAssertions = nil
+		defer next.hmacSecret.clear()
 	}
 
-	encoded, err := s.signAssertion(cred, next.rpIdHash, next.flags, next.clientDataHash, 0)
+	encoded, err := s.signAssertion(cred, next.rpIdHash, next.flags, next.clientDataHash, 0, next.hmacSecret)
 	if err != nil {
 		log.Printf("GetNextAssertion err: %s", err)
 		token.WriteCtap2Response(ctx, evt, ctap2.StatusOperationDenied, nil)
@@ -1073,12 +1123,22 @@ func (s *server) handleGetNextAssertion(ctx context.Context, token tokenResponde
 // signAssertion builds an authenticatorGetAssertion response for cred. A
 // resident credential (one with a UserID) includes the user entity; its name
 // and displayName only when the user was verified (CTAP 2.1 §6.2.2 step 12).
-func (s *server) signAssertion(cred ctap2.StoredCredential, rpIdHash [32]byte, flags byte, clientDataHash []byte, numberOfCredentials int) ([]byte, error) {
-	// authenticatorData: rpIdHash(32) | flags(1) | signCount(4)
+func (s *server) signAssertion(cred ctap2.StoredCredential, rpIdHash [32]byte, flags byte, clientDataHash []byte, numberOfCredentials int, hmacSecret *hmacSecretRequest) ([]byte, error) {
+	extBytes, err := s.assertionExtensionOutputs(cred, rpIdHash[:], flags&ctap2.AuthFlagUV != 0, hmacSecret)
+	if err != nil {
+		return nil, err
+	}
+	authDataFlags := flags
+	if extBytes != nil {
+		authDataFlags |= ctap2.AuthFlagED
+	}
+
+	// authenticatorData: rpIdHash(32) | flags(1) | signCount(4) | extensions
 	var authDataBuf bytes.Buffer
 	authDataBuf.Write(rpIdHash[:])
-	authDataBuf.WriteByte(flags)
+	authDataBuf.WriteByte(authDataFlags)
 	binary.Write(&authDataBuf, binary.BigEndian, s.signer.Counter())
+	authDataBuf.Write(extBytes)
 	authDataBytes := authDataBuf.Bytes()
 
 	// Sign sha256(authData || clientDataHash) per WebAuthn §7.2.

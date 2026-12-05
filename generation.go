@@ -21,7 +21,9 @@ import (
 
 // SecretDeriver derives secrets bound to the authenticator: the same input
 // always gives the same 32 bytes, and computing them takes the backend's key
-// (for the tpm backend, an HMAC key that never leaves the TPM).
+// (for the tpm backend, an HMAC key that never leaves the TPM). The
+// credential generation and the hmac-secret extension's CredRandom are
+// derived with it.
 type SecretDeriver interface {
 	DeriveSecret(input []byte) ([]byte, error)
 }

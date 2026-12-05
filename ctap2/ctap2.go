@@ -60,6 +60,7 @@ type MakeCredentialRequest struct {
 	User             UserEntity       `cbor:"3,keyasint"`
 	PubKeyCredParams []CredParam      `cbor:"4,keyasint"`
 	ExcludeList      []CredDescriptor `cbor:"5,keyasint,omitempty"`
+	Extensions       *MakeCredExts    `cbor:"6,keyasint,omitempty"`
 	Options          *MakeCredOptions `cbor:"7,keyasint,omitempty"`
 	// PinUvAuthParam is nil when absent and empty when the platform sent a
 	// zero-length one (the "touch to select" probe).
@@ -72,6 +73,7 @@ type GetAssertionRequest struct {
 	RPID           string            `cbor:"1,keyasint"`
 	ClientDataHash []byte            `cbor:"2,keyasint"`
 	AllowList      []CredDescriptor  `cbor:"3,keyasint,omitempty"`
+	Extensions     *GetAssertExts    `cbor:"4,keyasint,omitempty"`
 	Options        *GetAssertOptions `cbor:"5,keyasint,omitempty"`
 	// PinUvAuthParam is nil when absent and empty when zero-length.
 	PinUvAuthParam    []byte                     `cbor:"6,keyasint,omitempty"`

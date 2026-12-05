@@ -5,7 +5,6 @@ import (
 	"crypto/ecdsa"
 	"errors"
 	"testing"
-	"time"
 
 	"github.com/matejsmycka/linux-id/ctap2"
 	"github.com/matejsmycka/linux-id/fidohid"
@@ -87,13 +86,6 @@ func TestLegacyResidentCredential_ListedWithDerivedKey(t *testing.T) {
 	if c, _ := s.cs.Find(legacy); len(c.PublicKey) == 0 {
 		t.Error("derived public key not recorded")
 	}
-}
-
-// restarted returns a fresh server on the same store and backend, as after a
-// daemon restart: what is on disk and in the TPM is kept.
-func restarted(t *testing.T, s *server) *server {
-	t.Helper()
-	return &server{pe: s.pe, verifier: s.verifier, signer: s.signer, cs: s.cs, gens: s.gens, startedAt: time.Now()}
 }
 
 // failingNextGeneration fails to move the generation counter.
