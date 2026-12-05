@@ -126,12 +126,31 @@ func (v *fprintdVerifier) PerformsUV() bool { return true }
 
 const uvCacheTTL = 5 * time.Second
 
+// cachingVerifier uses an approval again only for the same prompt.
+// The prompt contains the operation and the RP ID, thus an approval stays with one RP.
 type cachingVerifier struct {
-	inner  UserVerifier
-	ttl    time.Duration
-	now    func() time.Time
-	mu     sync.Mutex
-	lastOK time.Time
+	inner      UserVerifier
+	ttl        time.Duration
+	now        func() time.Time
+	mu         sync.Mutex
+	lastOK     time.Time
+	lastPrompt string
+}
+
+func (v *cachingVerifier) hasFreshApproval(prompt string) bool {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	if v.lastOK.IsZero() || prompt != v.lastPrompt {
+		return false
+	}
+	return v.now().Sub(v.lastOK) < v.ttl
+}
+
+func (v *cachingVerifier) recordApproval(prompt string) {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	v.lastOK = v.now()
+	v.lastPrompt = prompt
 }
 
 func newCachingVerifier(inner UserVerifier) *cachingVerifier {
@@ -139,15 +158,12 @@ func newCachingVerifier(inner UserVerifier) *cachingVerifier {
 }
 
 func (v *cachingVerifier) VerifyUser(prompt string) (<-chan VerifyResult, error) {
-	v.mu.Lock()
-	if !v.lastOK.IsZero() && v.now().Sub(v.lastOK) < v.ttl {
-		v.mu.Unlock()
+	if v.hasFreshApproval(prompt) {
 		log.Print("verifier: UV cache hit, skipping prompt")
 		ch := make(chan VerifyResult, 1)
 		ch <- VerifyResult{OK: true}
 		return ch, nil
 	}
-	v.mu.Unlock()
 
 	innerCh, err := v.inner.VerifyUser(prompt)
 	if err != nil {
@@ -157,9 +173,7 @@ func (v *cachingVerifier) VerifyUser(prompt string) (<-chan VerifyResult, error)
 	go func() {
 		r := <-innerCh
 		if r.OK {
-			v.mu.Lock()
-			v.lastOK = v.now()
-			v.mu.Unlock()
+			v.recordApproval(prompt)
 		}
 		out <- r
 	}()
