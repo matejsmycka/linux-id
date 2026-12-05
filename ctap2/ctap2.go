@@ -16,6 +16,7 @@ const (
 	StatusOperationDenied     = byte(0x27)
 	StatusInvalidOption       = byte(0x2C) // uv=true but authenticator cannot verify identity
 	StatusNoCredentials       = byte(0x2E)
+	StatusKeepaliveCancel     = byte(0x2D) // request cancelled with CTAPHID_CANCEL
 	StatusUserActionTimeout   = byte(0x2F) // CTAP 2.1 §8.2 / FIDO_ERR_USER_ACTION_TIMEOUT
 	StatusNotAllowed          = byte(0x30)
 	StatusUVInvalid           = byte(0x3F)
