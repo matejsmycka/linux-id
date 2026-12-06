@@ -780,6 +780,8 @@ func (s *server) handleMakeCredential(ctx context.Context, token tokenResponder,
 		})
 		if err != nil {
 			log.Printf("MakeCredential credstore save err: %s", err)
+			token.WriteCtap2Response(ctx, evt, ctap2.StatusOther, nil)
+			return
 		}
 	}
 
@@ -842,7 +844,7 @@ func (s *server) handleGetAssertion(ctx context.Context, token tokenResponder, e
 			token.WriteCtap2Response(ctx, evt, ctap2.StatusNoCredentials, nil)
 			return
 		}
-		storedCred = &creds[0]
+		storedCred = &creds[len(creds)-1]
 		keyHandle = storedCred.CredID
 	}
 

@@ -62,22 +62,32 @@ func (cs *CredStore) store(creds []StoredCredential) error {
 	return os.Rename(tmp, cs.path)
 }
 
-// Save appends c to the store, replacing any existing entry with the same CredID.
+// Save adds c as the newest entry.
+// Save removes each entry that has the same CredID, or the same RP and user (CTAP 2.1 §6.1.2).
 func (cs *CredStore) Save(c StoredCredential) error {
 	creds, err := cs.load()
 	if err != nil {
 		return err
 	}
-	for i, existing := range creds {
-		if bytes.Equal(existing.CredID, c.CredID) {
-			creds[i] = c
-			return cs.store(creds)
+	kept := make([]StoredCredential, 0, len(creds)+1)
+	for _, existing := range creds {
+		if !c.replaces(existing) {
+			kept = append(kept, existing)
 		}
 	}
-	return cs.store(append(creds, c))
+	return cs.store(append(kept, c))
 }
 
-// FindByRPID returns all credentials whose RPIDHash matches.
+func (c StoredCredential) replaces(old StoredCredential) bool {
+	if bytes.Equal(old.CredID, c.CredID) {
+		return true
+	}
+	sameRP := bytes.Equal(old.RPIDHash, c.RPIDHash)
+	sameUser := bytes.Equal(old.UserID, c.UserID)
+	return sameRP && sameUser
+}
+
+// FindByRPID returns all credentials whose RPIDHash matches. The newest entry is last.
 func (cs *CredStore) FindByRPID(rpIdHash []byte) ([]StoredCredential, error) {
 	creds, err := cs.load()
 	if err != nil {
