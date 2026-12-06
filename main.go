@@ -282,35 +282,42 @@ func (s *server) run() {
 	go token.Run(ctx)
 
 	for evt := range token.Events() {
-		// Route CTAP2 (CmdCbor) events before accessing evt.Req.
-		if evt.RawCbor != nil {
-			s.handleCtap2(ctx, token, evt)
-			continue
-		}
+		s.handleEvent(evt.Context(), token, evt)
+		token.Complete(evt)
+	}
+}
 
-		if evt.Error != nil {
-			log.Printf("got token error: %s", evt.Error)
-			continue
-		}
+// handleEvent answers one request from the transport. ctx is cancelled if the
+// host cancels the request.
+func (s *server) handleEvent(ctx context.Context, token tokenResponder, evt fidohid.AuthEvent) {
+	// Route CTAP2 (CmdCbor) events before accessing evt.Req.
+	if evt.RawCbor != nil {
+		s.handleCtap2(ctx, token, evt)
+		return
+	}
 
-		req := evt.Req
+	if evt.Error != nil {
+		log.Printf("got token error: %s", evt.Error)
+		return
+	}
 
-		if req.Command == fidoauth.CmdAuthenticate {
-			log.Printf("got AuthenticateCmd site=%s", sitesignatures.FromAppParam(req.Authenticate.ApplicationParam))
-			s.handleAuthenticate(ctx, token, evt)
-		} else if req.Command == fidoauth.CmdRegister {
-			log.Printf("got RegisterCmd site=%s", sitesignatures.FromAppParam(req.Register.ApplicationParam))
-			s.handleRegister(ctx, token, evt)
-		} else if req.Command == fidoauth.CmdVersion {
-			log.Print("got VersionCmd")
-			s.handleVersion(ctx, token, evt)
-		} else {
-			log.Printf("unsupported request type: 0x%02x\n", req.Command)
-			// send a not supported error for any commands that we don't understand.
-			// Browsers depend on this to detect what features the token supports
-			// (i.e. the u2f backwards compatibility)
-			token.WriteResponse(ctx, evt, nil, statuscode.ClaNotSupported)
-		}
+	req := evt.Req
+
+	if req.Command == fidoauth.CmdAuthenticate {
+		log.Printf("got AuthenticateCmd site=%s", sitesignatures.FromAppParam(req.Authenticate.ApplicationParam))
+		s.handleAuthenticate(ctx, token, evt)
+	} else if req.Command == fidoauth.CmdRegister {
+		log.Printf("got RegisterCmd site=%s", sitesignatures.FromAppParam(req.Register.ApplicationParam))
+		s.handleRegister(ctx, token, evt)
+	} else if req.Command == fidoauth.CmdVersion {
+		log.Print("got VersionCmd")
+		s.handleVersion(ctx, token, evt)
+	} else {
+		log.Printf("unsupported request type: 0x%02x\n", req.Command)
+		// send a not supported error for any commands that we don't understand.
+		// Browsers depend on this to detect what features the token supports
+		// (i.e. the u2f backwards compatibility)
+		token.WriteResponse(ctx, evt, nil, statuscode.ClaNotSupported)
 	}
 }
 
@@ -528,6 +535,16 @@ func (s *server) registerSite(ctx context.Context, token tokenResponder, evt fid
 	}
 }
 
+// statusForDone is the status for a request whose wait for the user ended:
+// the host cancelled it (CTAPHID_CANCEL) or it timed out.
+func statusForDone(ctx context.Context) byte {
+	if errors.Is(ctx.Err(), context.Canceled) {
+		log.Print("request cancelled by host")
+		return ctap2.StatusKeepaliveCancel
+	}
+	return ctap2.StatusUserActionTimeout
+}
+
 // handleCtap2 dispatches incoming CTAP2 (CmdCbor) events.
 func (s *server) handleCtap2(ctx context.Context, token tokenResponder, evt fidohid.AuthEvent) {
 	if len(evt.RawCbor) == 0 {
@@ -539,72 +556,13 @@ func (s *server) handleCtap2(ctx context.Context, token tokenResponder, evt fido
 	case ctap2.CmdGetInfo:
 		s.handleGetInfo(ctx, token, evt)
 	case ctap2.CmdMakeCredential:
-		kt, halt := withKeepalive(token, evt)
-		defer halt()
-		s.handleMakeCredential(ctx, kt, evt, payload)
+		s.handleMakeCredential(ctx, token, evt, payload)
 	case ctap2.CmdGetAssertion:
-		kt, halt := withKeepalive(token, evt)
-		defer halt()
-		s.handleGetAssertion(ctx, kt, evt, payload)
+		s.handleGetAssertion(ctx, token, evt, payload)
 	default:
 		log.Printf("unsupported CTAP2 cmd 0x%02x", cmd)
 		token.WriteCtap2Response(ctx, evt, ctap2.StatusNotAllowed, nil)
 	}
-}
-
-const keepaliveInterval = 100 * time.Millisecond
-
-// keepaliveWriter is implemented by *fidohid.SoftToken.
-type keepaliveWriter interface {
-	WriteKeepalive(evt fidohid.AuthEvent, status byte) error
-}
-
-// keepaliveResponder sends CTAPHID_KEEPALIVE frames until the first reply is
-// written. Without them, clients time out while the user scans a finger or
-// the TPM signs (CTAP 2.1 §11.2.9.1.4).
-type keepaliveResponder struct {
-	tokenResponder
-	stop chan struct{}
-	done chan struct{}
-	once sync.Once
-}
-
-// withKeepalive returns a responder that sends keepalives until the reply,
-// plus a halt func the caller must run once the handler returns.
-func withKeepalive(token tokenResponder, evt fidohid.AuthEvent) (tokenResponder, func()) {
-	kw, ok := token.(keepaliveWriter)
-	if !ok {
-		return token, func() {}
-	}
-	k := &keepaliveResponder{tokenResponder: token, stop: make(chan struct{}), done: make(chan struct{})}
-	go func() {
-		defer close(k.done)
-		t := time.NewTicker(keepaliveInterval)
-		defer t.Stop()
-		for {
-			select {
-			case <-k.stop:
-				return
-			case <-t.C:
-				if err := kw.WriteKeepalive(evt, fidohid.KeepaliveProcessing); err != nil {
-					log.Printf("keepalive write err: %s", err)
-				}
-			}
-		}
-	}()
-	return k, k.halt
-}
-
-// halt stops the keepalive loop and waits for it, so no keepalive frame can
-// interleave with or follow the reply.
-func (k *keepaliveResponder) halt() {
-	k.once.Do(func() { close(k.stop) })
-	<-k.done
-}
-
-func (k *keepaliveResponder) WriteCtap2Response(ctx context.Context, evt fidohid.AuthEvent, status byte, data []byte) error {
-	k.halt()
-	return k.tokenResponder.WriteCtap2Response(ctx, evt, status, data)
 }
 
 // handleGetInfo returns CTAP2 authenticator capabilities.
@@ -684,6 +642,8 @@ func (s *server) handleMakeCredential(ctx context.Context, token tokenResponder,
 	}
 	childCtx, cancel := context.WithTimeout(ctx, 35*time.Second)
 	defer cancel()
+	evt.SetKeepalive(fidohid.KeepaliveUPNeeded)
+	defer evt.SetKeepalive(fidohid.KeepaliveProcessing)
 	select {
 	case result := <-resultCh:
 		if !result.OK {
@@ -694,7 +654,7 @@ func (s *server) handleMakeCredential(ctx context.Context, token tokenResponder,
 			return
 		}
 	case <-childCtx.Done():
-		token.WriteCtap2Response(ctx, evt, ctap2.StatusUserActionTimeout, nil)
+		token.WriteCtap2Response(ctx, evt, statusForDone(ctx), nil)
 		return
 	}
 
@@ -780,6 +740,8 @@ func (s *server) handleMakeCredential(ctx context.Context, token tokenResponder,
 		})
 		if err != nil {
 			log.Printf("MakeCredential credstore save err: %s", err)
+			token.WriteCtap2Response(ctx, evt, ctap2.StatusOther, nil)
+			return
 		}
 	}
 
@@ -842,7 +804,7 @@ func (s *server) handleGetAssertion(ctx context.Context, token tokenResponder, e
 			token.WriteCtap2Response(ctx, evt, ctap2.StatusNoCredentials, nil)
 			return
 		}
-		storedCred = &creds[0]
+		storedCred = &creds[len(creds)-1]
 		keyHandle = storedCred.CredID
 	}
 
@@ -854,6 +816,8 @@ func (s *server) handleGetAssertion(ctx context.Context, token tokenResponder, e
 	}
 	childCtx, cancel := context.WithTimeout(ctx, 35*time.Second)
 	defer cancel()
+	evt.SetKeepalive(fidohid.KeepaliveUPNeeded)
+	defer evt.SetKeepalive(fidohid.KeepaliveProcessing)
 	select {
 	case result := <-resultCh:
 		if !result.OK {
@@ -864,7 +828,7 @@ func (s *server) handleGetAssertion(ctx context.Context, token tokenResponder, e
 			return
 		}
 	case <-childCtx.Done():
-		token.WriteCtap2Response(ctx, evt, ctap2.StatusUserActionTimeout, nil)
+		token.WriteCtap2Response(ctx, evt, statusForDone(ctx), nil)
 		return
 	}
 

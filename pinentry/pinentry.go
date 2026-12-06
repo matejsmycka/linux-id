@@ -19,6 +19,9 @@ func New() *Pinentry {
 type Pinentry struct {
 	mu            sync.Mutex
 	activeRequest *request
+
+	// process replaces the pinentry program. Only tests set it.
+	process pinentry.Process
 }
 
 type request struct {
@@ -78,6 +81,20 @@ func (pe *Pinentry) ConfirmPresence(prompt string, challengeParam, applicationPa
 	return pe.activeRequest.pendingResult, nil
 }
 
+// dialogTimeout must be less than the 35 s CTAP2 handler timeout in package main.
+// If the dialog stays open after the handler stops, it blocks all subsequent requests.
+const dialogTimeout = 30 * time.Second
+
+func clientOptions(binary, prompt string) []pinentry.ClientOption {
+	return []pinentry.ClientOption{
+		pinentry.WithBinaryName(binary),
+		pinentry.WithDesc(prompt),
+		pinentry.WithTitle("LINUX-ID"),
+		pinentry.WithPrompt("LINUX-ID"),
+		pinentry.WithTimeout(dialogTimeout),
+	}
+}
+
 func (pe *Pinentry) prompt(req *request, prompt string) {
 	sendResult := func(r Result) {
 		select {
@@ -99,12 +116,12 @@ func (pe *Pinentry) prompt(req *request, prompt string) {
 		clientBinary = "pinentry"
 	}
 
-	client, err := pinentry.NewClient(
-		pinentry.WithBinaryName(clientBinary),
-		pinentry.WithDesc(prompt),
-		pinentry.WithTitle("LINUX-ID"),
-		pinentry.WithPrompt("LINUX-ID"),
-	)
+	options := clientOptions(clientBinary, prompt)
+	if pe.process != nil {
+		options = append(options, pinentry.WithProcess(pe.process))
+	}
+
+	client, err := pinentry.NewClient(options...)
 	if err != nil {
 		sendResult(Result{Error: err})
 		return
