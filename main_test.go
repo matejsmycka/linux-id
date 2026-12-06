@@ -81,11 +81,13 @@ type fakeVerifier struct {
 	nextResult VerifyResult
 	startErr   error
 	blockUntil chan struct{}
+	lastCtx    context.Context
 }
 
-func (v *fakeVerifier) VerifyUser(prompt string) (<-chan VerifyResult, error) {
+func (v *fakeVerifier) VerifyUser(ctx context.Context, req VerifyRequest) (<-chan VerifyResult, error) {
+	v.lastCtx = ctx
 	v.callCount++
-	v.prompts = append(v.prompts, prompt)
+	v.prompts = append(v.prompts, req.Prompt)
 	if v.startErr != nil {
 		return nil, v.startErr
 	}
@@ -436,7 +438,7 @@ func TestCachingVerifier_CachesRecentSuccess(t *testing.T) {
 	inner := &fakeVerifier{nextResult: VerifyResult{OK: true}}
 	v := newCachingVerifier(inner)
 
-	ch1, err := v.VerifyUser("first")
+	ch1, err := v.VerifyUser(context.Background(), VerifyRequest{RPID: "rp.example", Prompt: "first"})
 	if err != nil {
 		t.Fatalf("first VerifyUser: %s", err)
 	}
@@ -447,7 +449,7 @@ func TestCachingVerifier_CachesRecentSuccess(t *testing.T) {
 		t.Fatalf("after first call, inner.callCount = %d, want 1", inner.callCount)
 	}
 
-	ch2, err := v.VerifyUser("first")
+	ch2, err := v.VerifyUser(context.Background(), VerifyRequest{RPID: "rp.example", Prompt: "first"})
 	if err != nil {
 		t.Fatalf("second VerifyUser: %s", err)
 	}
@@ -463,12 +465,12 @@ func TestCachingVerifier_DoesNotCacheFailure(t *testing.T) {
 	inner := &fakeVerifier{nextResult: VerifyResult{OK: false}}
 	v := newCachingVerifier(inner)
 
-	ch1, _ := v.VerifyUser("a")
+	ch1, _ := v.VerifyUser(context.Background(), VerifyRequest{RPID: "rp.example", Prompt: "a"})
 	if r := <-ch1; r.OK {
 		t.Fatalf("first result must not be OK; got %+v", r)
 	}
 
-	ch2, _ := v.VerifyUser("b")
+	ch2, _ := v.VerifyUser(context.Background(), VerifyRequest{RPID: "rp.example", Prompt: "b"})
 	if r := <-ch2; r.OK {
 		t.Errorf("second result must not be OK from cache after a failure; got %+v", r)
 	}
@@ -484,7 +486,7 @@ func TestCachingVerifier_CacheExpires(t *testing.T) {
 	now := time.Now()
 	v.now = func() time.Time { return now }
 
-	ch1, _ := v.VerifyUser("a")
+	ch1, _ := v.VerifyUser(context.Background(), VerifyRequest{RPID: "rp.example", Prompt: "a"})
 	<-ch1
 	if inner.callCount != 1 {
 		t.Fatalf("after first call, inner.callCount = %d, want 1", inner.callCount)
@@ -492,7 +494,7 @@ func TestCachingVerifier_CacheExpires(t *testing.T) {
 
 	now = now.Add(2 * uvCacheTTL)
 
-	ch2, _ := v.VerifyUser("a")
+	ch2, _ := v.VerifyUser(context.Background(), VerifyRequest{RPID: "rp.example", Prompt: "a"})
 	<-ch2
 	if inner.callCount != 2 {
 		t.Errorf("expired cache should not short-circuit; inner.callCount = %d, want 2", inner.callCount)
@@ -1860,59 +1862,32 @@ func TestCredStoreIsIsolatedToTempDir(t *testing.T) {
 	}
 }
 
-// keepaliveRecorder logs keepalives and replies in order, from any goroutine.
-type keepaliveRecorder struct {
-	mu     sync.Mutex
-	events []string
-}
-
-func (r *keepaliveRecorder) WriteResponse(context.Context, fidohid.AuthEvent, []byte, uint16) error {
-	return nil
-}
-
-func (r *keepaliveRecorder) WriteCtap2Response(_ context.Context, _ fidohid.AuthEvent, status byte, _ []byte) error {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	r.events = append(r.events, fmt.Sprintf("reply:0x%02x", status))
-	return nil
-}
-
-func (r *keepaliveRecorder) WriteKeepalive(_ fidohid.AuthEvent, status byte) error {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	r.events = append(r.events, fmt.Sprintf("keepalive:0x%02x", status))
-	return nil
-}
-
-// While the user is being verified, the authenticator must send keepalives;
-// otherwise Firefox on Linux drops the request after 2s. After the reply,
-// no more keepalives may follow.
-func TestHandleCtap2_SendsKeepaliveUntilReply(t *testing.T) {
-	gate := make(chan struct{})
-	verifier := &fakeVerifier{performsUV: true, nextResult: VerifyResult{OK: true}, blockUntil: gate}
+// TestGetAssertion_HostCancel asserts that a CTAPHID_CANCEL, which cancels
+// the request context, while waiting for the user is answered with
+// CTAP2_ERR_KEEPALIVE_CANCEL rather than a timeout.
+func TestGetAssertion_HostCancel(t *testing.T) {
+	verifier := &fakeVerifier{performsUV: true, nextResult: VerifyResult{OK: true}}
 	s := newTestServer(t, verifier, &fakePinentry{})
+	credID := registerCred(t, s, "cancel.example.com", "Cancel", "user", false)
 
-	payload := makeMakeCredCBOR(t, "keepalive.example", "KA", "user", false, false)
-	rec := &keepaliveRecorder{}
-	go func() {
-		time.Sleep(5 * keepaliveInterval)
-		close(gate)
-	}()
-	s.handleCtap2(context.Background(), rec, fidohid.AuthEvent{RawCbor: append([]byte{ctap2.CmdMakeCredential}, payload...)})
-	time.Sleep(3 * keepaliveInterval)
+	gate := make(chan struct{})
+	verifier.blockUntil = gate
+	defer close(gate)
 
-	rec.mu.Lock()
-	defer rec.mu.Unlock()
-	if len(rec.events) < 3 {
-		t.Fatalf("events=%v, want keepalives before reply", rec.events)
+	ctx, cancel := context.WithCancel(context.Background())
+	time.AfterFunc(20*time.Millisecond, cancel)
+
+	resp := &fakeResponder{}
+	payload := makeAssertionCBOR(t, "cancel.example.com",
+		[]ctap2.CredDescriptor{{Type: "public-key", ID: credID}},
+		nil)
+	s.handleGetAssertion(ctx, resp, fidohid.AuthEvent{}, payload)
+
+	if got := resp.lastCtap2().status; got != ctap2.StatusKeepaliveCancel {
+		t.Fatalf("expected StatusKeepaliveCancel (0x%02x), got 0x%02x",
+			ctap2.StatusKeepaliveCancel, got)
 	}
-	last := rec.events[len(rec.events)-1]
-	if last != fmt.Sprintf("reply:0x%02x", ctap2.StatusOK) {
-		t.Fatalf("last event=%q, want OK reply last; events=%v", last, rec.events)
-	}
-	for _, e := range rec.events[:len(rec.events)-1] {
-		if e != "keepalive:0x01" {
-			t.Fatalf("unexpected event before reply: %q", e)
-		}
+	if verifier.lastCtx == nil || verifier.lastCtx.Err() == nil {
+		t.Fatal("verifier context was not cancelled, so a fingerprint scan would keep running")
 	}
 }
