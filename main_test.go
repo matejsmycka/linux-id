@@ -447,7 +447,7 @@ func TestCachingVerifier_CachesRecentSuccess(t *testing.T) {
 		t.Fatalf("after first call, inner.callCount = %d, want 1", inner.callCount)
 	}
 
-	ch2, err := v.VerifyUser("second")
+	ch2, err := v.VerifyUser("first")
 	if err != nil {
 		t.Fatalf("second VerifyUser: %s", err)
 	}
@@ -492,7 +492,7 @@ func TestCachingVerifier_CacheExpires(t *testing.T) {
 
 	now = now.Add(2 * uvCacheTTL)
 
-	ch2, _ := v.VerifyUser("b")
+	ch2, _ := v.VerifyUser("a")
 	<-ch2
 	if inner.callCount != 2 {
 		t.Errorf("expired cache should not short-circuit; inner.callCount = %d, want 2", inner.callCount)
