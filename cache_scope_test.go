@@ -1,10 +1,17 @@
 package main
 
-import "testing"
+import (
+	"context"
+	"strings"
+	"testing"
+)
 
+// verifyOK verifies a request whose prompt names its relying party, as the
+// handlers' prompts do ("FIDO2 Authenticate: <rp>").
 func verifyOK(t *testing.T, v UserVerifier, prompt string) {
 	t.Helper()
-	ch, err := v.VerifyUser(prompt)
+	rpID := prompt[strings.LastIndex(prompt, " ")+1:]
+	ch, err := v.VerifyUser(context.Background(), VerifyRequest{RPID: rpID, Prompt: prompt})
 	if err != nil {
 		t.Fatalf("VerifyUser(%q): %s", prompt, err)
 	}
@@ -46,5 +53,20 @@ func TestCachingVerifier_ReusesApprovalForSamePrompt(t *testing.T) {
 
 	if inner.callCount != 1 {
 		t.Errorf("inner.callCount = %d, want 1", inner.callCount)
+	}
+}
+
+func TestCachingVerifier_NeverServesRequestsWithoutRP(t *testing.T) {
+	inner := &fakeVerifier{nextResult: VerifyResult{OK: true}}
+	v := newCachingVerifier(inner)
+	for range 2 {
+		ch, err := v.VerifyUser(context.Background(), VerifyRequest{Prompt: "FIDO2: select linux-id"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		<-ch
+	}
+	if inner.callCount != 2 {
+		t.Errorf("inner.callCount = %d, want 2: a request without an RP was served from the cache", inner.callCount)
 	}
 }
