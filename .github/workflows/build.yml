@@ -35,3 +35,73 @@ jobs:
 
     - name: Cross compile for arm (RPI)
       run: env GOOS=linux GOARCH=arm GOARM=5 go build -v ./...
+
+  e2e:
+    name: E2E (${{ matrix.name }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: memory
+            backend: memory
+            tpm: none
+          - name: tpm-socket
+            backend: tpm
+            tpm: socket
+
+    steps:
+    - name: Check out code
+      uses: actions/checkout@v3
+
+    - name: Set up Go
+      uses: actions/setup-go@v4
+      with:
+        go-version: 1.26.0
+
+    - name: Set up Python
+      uses: actions/setup-python@v5
+      with:
+        python-version: '3.13'
+
+    - name: Install test client
+      run: pip install -r e2e/requirements.txt
+
+    - name: Give the runner user access to uhid and the linux-id hidraw node
+      if: ${{ !env.ACT }}
+      run: |
+        sudo modprobe uhid
+        sudo chmod 666 /dev/uhid
+        echo 'SUBSYSTEM=="hidraw", KERNELS=="0003:15D9:0A37.*", MODE="0666"' \
+          | sudo tee /etc/udev/rules.d/99-linux-id-e2e.rules
+        sudo udevadm control --reload-rules
+
+    - name: Install swtpm
+      if: matrix.tpm != 'none'
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y swtpm
+
+    - name: Start two software TPMs on Unix sockets
+      id: socket
+      if: matrix.tpm == 'socket'
+      run: |
+        dev=$(e2e/tools/start-swtpm-socket.sh /tmp/e2e-tpm-a)
+        alt=$(e2e/tools/start-swtpm-socket.sh /tmp/e2e-tpm-b)
+        echo "device=$dev" >> "$GITHUB_OUTPUT"
+        echo "alt=$alt" >> "$GITHUB_OUTPUT"
+
+    - name: Run E2E tests
+      env:
+        E2E_BACKEND: ${{ matrix.backend }}
+        E2E_TPM_DEVICE: ${{ steps.socket.outputs.device }}
+        E2E_TPM_DEVICE_ALT: ${{ steps.socket.outputs.alt }}
+      run: e2e/run.sh
+
+    - name: Show TPM logs on failure
+      if: failure() && matrix.tpm != 'none'
+      run: |
+        uname -r
+        sudo dmesg | grep -iE 'tpm|apparmor' | tail -50 || true
+        sudo sh -c 'cat /tmp/e2e-tpm-*/swtpm.log' || true
