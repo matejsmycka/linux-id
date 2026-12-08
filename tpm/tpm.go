@@ -7,12 +7,14 @@ import (
 	"fmt"
 	"io"
 	"math/big"
+	"os"
 	"sync"
 	"time"
 
 	tpm2 "github.com/google/go-tpm/tpm2"
 	"github.com/google/go-tpm/tpm2/transport"
 	"github.com/google/go-tpm/tpm2/transport/linuxtpm"
+	"github.com/google/go-tpm/tpm2/transport/linuxudstpm"
 	"github.com/matejsmycka/linux-id/internal/lencode"
 	"golang.org/x/crypto/cryptobyte"
 	"golang.org/x/crypto/cryptobyte/asn1"
@@ -29,7 +31,16 @@ type TPM struct {
 	mu         sync.Mutex
 }
 
+// open uses a Unix socket when devicePath is one, for example swtpm in tests.
+// A socket has no kernel resource manager, so every caller must flush its handles.
 func (t *TPM) open() (transport.TPMCloser, error) {
+	fi, err := os.Stat(t.devicePath)
+	if err != nil {
+		return nil, err
+	}
+	if fi.Mode()&os.ModeSocket != 0 {
+		return linuxudstpm.Open(t.devicePath)
+	}
 	return linuxtpm.Open(t.devicePath)
 }
 
