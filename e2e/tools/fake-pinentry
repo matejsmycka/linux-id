@@ -1,0 +1,38 @@
+#!/bin/sh
+# Minimal Assuan responder for the E2E tests.
+# The CONFIRM answer comes from the file in E2E_PINENTRY_CTL:
+#   ok       -> confirm
+#   cancel   -> user cancel
+#   delay:N  -> wait N seconds, then confirm
+ctl="${E2E_PINENTRY_CTL:?E2E_PINENTRY_CTL is not set}"
+log="${E2E_PINENTRY_LOG:-/dev/null}"
+
+answer_confirm() {
+	echo confirm >>"$log"
+	mode=$(cat "$ctl" 2>/dev/null || echo ok)
+	case "$mode" in
+	ok) echo OK ;;
+	cancel) echo "ERR 83886179 Operation cancelled <Pinentry>" ;;
+	delay:*)
+		sleep "${mode#delay:}"
+		echo OK
+		;;
+	*) echo "ERR 1 unknown fake-pinentry mode: $mode" ;;
+	esac
+}
+
+main() {
+	echo "OK fake pinentry ready"
+	while IFS= read -r line; do
+		case "$line" in
+		CONFIRM*) answer_confirm ;;
+		BYE)
+			echo OK
+			exit 0
+			;;
+		*) echo OK ;;
+		esac
+	done
+}
+
+main
