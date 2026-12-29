@@ -85,6 +85,8 @@ To use fingerprint authentication, run:
 
 `fprintd` must be installed and your fingerprint enrolled via `fprintd-enroll`.
 
+Add `--notify` to show a desktop notification that names the site while linux-id waits for your finger. It is off by default because browsers often show their own prompt.
+
 ### Resident credentials
 
 When a site requests `rk=true` (resident key), linux-id stores the credential locally at `~/.config/linux-id/creds.json`.

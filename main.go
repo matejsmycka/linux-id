@@ -24,6 +24,7 @@ import (
 	"github.com/matejsmycka/linux-id/fidohid"
 	"github.com/matejsmycka/linux-id/fprintd"
 	"github.com/matejsmycka/linux-id/memory"
+	"github.com/matejsmycka/linux-id/notify"
 	"github.com/matejsmycka/linux-id/pinentry"
 	"github.com/matejsmycka/linux-id/sitesignatures"
 	"github.com/matejsmycka/linux-id/statuscode"
@@ -33,6 +34,7 @@ import (
 var backend = flag.String("backend", "tpm", "tpm|memory")
 var device = flag.String("device", "/dev/tpmrm0", "TPM device path")
 var auth = flag.String("auth", "pinentry", "pinentry|fprintd — pinentry confirms presence (UP only); fprintd verifies identity via fingerprint (UP+UV)")
+var notifyFlag = flag.Bool("notify", false, "with --auth fprintd, show a desktop notification while waiting for the fingerprint")
 
 // ctap2Enc is the CTAP2 Canonical CBOR encoder. Per CTAP §6, all CTAP2
 // messages must use canonical encoding (sorted keys, shortest-form integers,
@@ -106,7 +108,7 @@ func (v *pinentryVerifier) PerformsUV() bool { return false }
 type fprintdVerifier struct{ fp *fprintd.Fprintd }
 
 func (v *fprintdVerifier) VerifyUser(prompt string) (<-chan VerifyResult, error) {
-	ch, err := v.fp.VerifyPresence()
+	ch, err := v.fp.VerifyPresence(prompt)
 	if err != nil {
 		return nil, err
 	}
@@ -241,7 +243,11 @@ func newServer() *server {
 	var inner UserVerifier
 	switch *auth {
 	case "fprintd":
-		inner = &fprintdVerifier{fp: fprintd.New()}
+		fp := fprintd.New()
+		if *notifyFlag {
+			fp.ShowPrompt = func(title, body string) fprintd.Prompt { return notify.Show(title, body) }
+		}
+		inner = &fprintdVerifier{fp: fp}
 	default:
 		inner = &pinentryVerifier{pe: pe}
 	}
