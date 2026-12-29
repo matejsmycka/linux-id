@@ -63,7 +63,22 @@ type Result struct {
 	Error error
 }
 
+// Prompt is what the user sees while a scan waits for a finger.
+type Prompt interface {
+	// Update replaces the title.
+	Update(title string)
+	Close()
+}
+
+const (
+	promptTitle      = "Touch the fingerprint sensor"
+	promptRetryTitle = "Fingerprint not recognized, try again"
+)
+
 type Fprintd struct {
+	// ShowPrompt, if set, is called when the sensor starts to wait for a finger.
+	ShowPrompt func(title, body string) Prompt
+
 	mu     sync.Mutex
 	active chan Result
 }
@@ -72,7 +87,8 @@ func New() *Fprintd { return &Fprintd{} }
 
 // VerifyPresence starts a fingerprint scan. If one is already in progress,
 // returns the same result channel (deduplication for browser retries).
-func (f *Fprintd) VerifyPresence() (chan Result, error) {
+// The reason tells the user what the scan is for.
+func (f *Fprintd) VerifyPresence(reason string) (chan Result, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 
@@ -83,7 +99,7 @@ func (f *Fprintd) VerifyPresence() (chan Result, error) {
 	ch := make(chan Result, 1)
 	f.active = ch
 	go func() {
-		err := verifyFingerprint()
+		err := f.verifyFingerprint(reason)
 		result := Result{OK: err == nil, Error: err}
 		f.mu.Lock()
 		f.active = nil
@@ -93,7 +109,7 @@ func (f *Fprintd) VerifyPresence() (chan Result, error) {
 	return ch, nil
 }
 
-func verifyFingerprint() error {
+func (f *Fprintd) verifyFingerprint(reason string) error {
 	conn, err := dbus.ConnectSystemBus()
 	if err != nil {
 		return err
@@ -144,6 +160,12 @@ func verifyFingerprint() error {
 	ctx, cancel := context.WithTimeout(context.Background(), totalDeadline)
 	defer cancel()
 
+	var prompt Prompt
+	if f.ShowPrompt != nil {
+		prompt = f.ShowPrompt(promptTitle, reason)
+		defer prompt.Close()
+	}
+
 	var lastErr error
 	for attempt := 1; attempt <= maxAttempts; attempt++ {
 		if attempt > 1 {
@@ -156,6 +178,9 @@ func verifyFingerprint() error {
 			}
 			if err := device.Call("net.reactivated.Fprint.Device.VerifyStart", 0, "any").Err; err != nil {
 				return fmt.Errorf("VerifyStart on attempt %d: %w", attempt, err)
+			}
+			if prompt != nil {
+				prompt.Update(promptRetryTitle)
 			}
 		} else {
 			log.Printf("fprintd: attempt %d/%d, awaiting fingerprint", attempt, maxAttempts)
